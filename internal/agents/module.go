@@ -1,0 +1,79 @@
+package agents
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/cuebo/cuebo-server/internal/agents/backend"
+	"github.com/cuebo/cuebo-server/internal/agents/store"
+	"github.com/cuebo/cuebo-server/internal/config"
+	"github.com/cuebo/cuebo-server/internal/host"
+)
+
+type Module struct {
+	services []*Service
+	routes   []host.Route
+	cards    []string
+}
+
+var _ host.Module = (*Module)(nil)
+
+func NewModule(ctx context.Context, cfg []config.Agent, db *store.Store) (*Module, error) {
+	m := &Module{}
+	for _, cfg := range cfg {
+		var b backend.Backend
+		if cfg.Backend == "codex" {
+			b = &backend.Codex{Config: cfg}
+		} else {
+			b = &backend.OpenCode{Config: cfg}
+		}
+		s, err := New(ctx, cfg.ID, b, db)
+		if err != nil {
+			return nil, err
+		}
+		m.add(cfg.ID, cfg.Backend, s)
+	}
+	return m, nil
+}
+
+func (m *Module) add(id, backendName string, s *Service) {
+	m.services = append(m.services, s)
+	p := &Protocol{Service: s}
+	prefix := "/agents/" + id
+	cardPath := prefix + a2asrv.WellKnownAgentCardPath
+	m.cards = append(m.cards, cardPath)
+	m.routes = append(m.routes,
+		host.Route{Pattern: prefix + "/a2a", Handler: a2asrv.NewJSONRPCHandler(p)},
+		host.Route{Pattern: prefix + "/rest/", Handler: http.StripPrefix(prefix+"/rest", a2asrv.NewRESTHandler(p))},
+		host.Route{Pattern: "GET " + cardPath, Public: true, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin, err := host.Origin(r)
+			if err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			card := &a2a.AgentCard{Name: id, Description: "Remote " + backendName + " agent", Version: host.Version,
+				SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(origin+prefix+"/a2a", a2a.TransportProtocolJSONRPC), a2a.NewAgentInterface(origin+prefix+"/rest", a2a.TransportProtocolHTTPJSON)},
+				Capabilities:        a2a.AgentCapabilities{Streaming: true}, DefaultInputModes: []string{"text/plain"}, DefaultOutputModes: []string{"text/plain"},
+				SecuritySchemes: a2a.NamedSecuritySchemes{"bearer": a2a.HTTPAuthSecurityScheme{Scheme: "bearer"}}, SecurityRequirements: a2a.SecurityRequirementsOptions{{"bearer": {}}},
+				Skills: []a2a.AgentSkill{{ID: "coding", Name: "Coding", Description: "Run coding tasks in the configured server workspace", Tags: []string{"coding", backendName}}}}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(card)
+		})},
+	)
+}
+func (m *Module) Capability() host.Capability {
+	return host.Capability{ID: "agents", Version: host.Version, Endpoints: m.cards}
+}
+func (m *Module) Routes() []host.Route { return m.routes }
+func (m *Module) Close(ctx context.Context) error {
+	var first error
+	for _, s := range m.services {
+		if err := s.Close(ctx); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}

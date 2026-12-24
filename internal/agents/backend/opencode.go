@@ -1,0 +1,353 @@
+package backend
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cuebo/cuebo-server/internal/config"
+)
+
+// OpenCode targets the native v2 HTTP API. The OpenCode server owns execution.
+type OpenCode struct {
+	Config config.Agent
+	Client *http.Client
+}
+
+func (o *OpenCode) Close() error { return nil }
+func (o *OpenCode) client() *http.Client {
+	if o.Client != nil {
+		return o.Client
+	}
+	return http.DefaultClient
+}
+func (o *OpenCode) request(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(o.Config.Endpoint, "/")+path, r)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if o.Config.PasswordEnv != "" {
+		password, ok := os.LookupEnv(o.Config.PasswordEnv)
+		if !ok || password == "" {
+			return nil, fmt.Errorf("OpenCode password environment variable %s is unset", o.Config.PasswordEnv)
+		}
+		req.SetBasicAuth("opencode", password)
+	}
+	resp, err := o.client().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		return nil, fmt.Errorf("OpenCode %s %s returned HTTP %d", method, path, resp.StatusCode)
+	}
+	return resp, nil
+}
+func (o *OpenCode) call(ctx context.Context, method, path string, in, out any) error {
+	x, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	resp, err := o.request(x, method, path, in)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if out == nil {
+		_, err = io.Copy(io.Discard, resp.Body)
+		return err
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(out)
+}
+
+type ocEvent struct {
+	Type string `json:"type"`
+	Data struct {
+		SessionID string          `json:"sessionID"`
+		ID        string          `json:"id"`
+		Delta     string          `json:"delta"`
+		Action    string          `json:"action"`
+		Resources []string        `json:"resources"`
+		Error     json.RawMessage `json:"error"`
+	} `json:"data"`
+}
+type ocPacket struct {
+	event ocEvent
+	err   error
+}
+
+func readSSE(ctx context.Context, body io.ReadCloser, out chan<- ocPacket) {
+	defer body.Close()
+	defer close(out)
+	scan := bufio.NewScanner(body)
+	scan.Buffer(make([]byte, 4096), 16<<20)
+	var data []string
+	send := func() bool {
+		if len(data) == 0 {
+			return true
+		}
+		var ev ocEvent
+		err := json.Unmarshal([]byte(strings.Join(data, "\n")), &ev)
+		data = nil
+		select {
+		case out <- ocPacket{ev, err}:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	for scan.Scan() {
+		line := scan.Text()
+		if line == "" {
+			if !send() {
+				return
+			}
+		} else if strings.HasPrefix(line, "data:") {
+			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		}
+	}
+	if !send() {
+		return
+	}
+	if err := scan.Err(); err != nil {
+		select {
+		case out <- ocPacket{err: err}:
+		case <-ctx.Done():
+		}
+	}
+}
+
+func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
+	var info map[string]any
+	if err := o.call(ctx, "GET", "/api/info", nil, &info); err != nil {
+		return fmt.Errorf("OpenCode v2 server is required: %w", err)
+	}
+	sessionID := req.SessionID
+	if sessionID == "" {
+		body := map[string]any{"location": map[string]string{"directory": o.Config.Workspace}, "title": "Cuebo remote agent"}
+		if o.Config.Model != "" {
+			provider, model, ok := strings.Cut(o.Config.Model, "/")
+			if !ok {
+				return fmt.Errorf("OpenCode model must be provider/model")
+			}
+			body["model"] = map[string]string{"providerID": provider, "id": model}
+		}
+		var res struct {
+			Data struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := o.call(ctx, "POST", "/api/session", body, &res); err != nil {
+			return err
+		}
+		sessionID = res.Data.ID
+		if sessionID == "" {
+			return fmt.Errorf("OpenCode returned no session ID")
+		}
+		if err := sink.Session(sessionID); err != nil {
+			return err
+		}
+	}
+	base := "/api/session/" + url.PathEscape(sessionID)
+	streamCtx, stopStream := context.WithCancel(ctx)
+	defer stopStream()
+	resp, err := o.request(streamCtx, "GET", "/api/event", nil)
+	if err != nil {
+		return err
+	}
+	packets := make(chan ocPacket, 128)
+	go readSSE(streamCtx, resp.Body, packets)
+	started := time.Now().UnixMilli()
+	var submitted struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err = o.call(ctx, "POST", base+"/prompt", map[string]any{"text": req.Text}, &submitted); err != nil {
+		return err
+	}
+	messageID := submitted.Data.ID
+	if messageID == "" {
+		return fmt.Errorf("OpenCode accepted a prompt without returning its message ID; delivery is unconfirmed")
+	}
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	var asks sync.Mutex
+	seenPermissions := map[string]bool{}
+	askPermission := func(ev ocEvent) {
+		if ev.Data.ID == "" || seenPermissions[ev.Data.ID] {
+			return
+		}
+		seenPermissions[ev.Data.ID] = true
+		go func() {
+			asks.Lock()
+			defer asks.Unlock()
+			answer, err := sink.Ask(ctx, Question{Prompt: ev.Data.Action + "\n" + strings.Join(ev.Data.Resources, "\n"), Approval: true})
+			decision := "reject"
+			if err == nil && answer == "approve" {
+				decision = "once"
+			} else if err == nil && answer == "approve-session" {
+				decision = "always"
+			}
+			_ = o.call(ctx, "POST", base+"/permission/"+url.PathEscape(ev.Data.ID)+"/reply", map[string]string{"decision": decision}, nil)
+		}()
+	}
+	finish := func(outcome string) error {
+		if outcome == "interrupted" {
+			return context.Canceled
+		}
+		if outcome != "succeeded" {
+			return fmt.Errorf("OpenCode execution %s", outcome)
+		}
+		text, err := o.finalText(ctx, base, messageID)
+		if err != nil {
+			return err
+		}
+		return sink.ReplaceText(text)
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			x, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var result struct {
+				Interrupted bool `json:"interrupted"`
+			}
+			if err := o.call(x, "POST", base+"/interrupt", nil, &result); err != nil {
+				return fmt.Errorf("OpenCode cancellation outcome is unconfirmed: %w", err)
+			}
+			if result.Interrupted {
+				return context.Canceled
+			}
+			return fmt.Errorf("OpenCode did not confirm interrupting this execution")
+		case packet, ok := <-packets:
+			if !ok {
+				packets = nil
+				continue
+			}
+			if packet.err != nil {
+				packets = nil
+				continue
+			} // keep querying native state; never resend
+			ev := packet.event
+			if ev.Data.SessionID != sessionID {
+				continue
+			}
+			switch ev.Type {
+			case "session.execution.started":
+				if err = sink.Status("OpenCode execution started"); err != nil {
+					return err
+				}
+			case "session.tool.called":
+				if err = sink.Status("Running tool: " + ev.Data.ID); err != nil {
+					return err
+				}
+			case "session.text.delta":
+				if err = sink.Text(ev.Data.Delta); err != nil {
+					return err
+				}
+			case "session.execution.succeeded":
+				return finish("succeeded")
+			case "session.execution.failed":
+				return fmt.Errorf("OpenCode execution failed: %s", ev.Data.Error)
+			case "session.execution.interrupted":
+				return context.Canceled
+			case "permission.asked":
+				askPermission(ev)
+			}
+		case <-ticker.C:
+			var state struct {
+				Data struct {
+					Outcome string `json:"outcome"`
+					Time    struct {
+						Busy int64 `json:"busy"`
+						Idle int64 `json:"idle"`
+					} `json:"time"`
+				} `json:"data"`
+			}
+			if err = o.call(ctx, "GET", base, nil, &state); err != nil {
+				return err
+			}
+			if state.Data.Time.Idle >= started && state.Data.Time.Idle >= state.Data.Time.Busy && state.Data.Outcome != "" {
+				return finish(state.Data.Outcome)
+			}
+			// Pending permissions are durable even if their transient SSE event was missed.
+			var pending struct {
+				Data []json.RawMessage `json:"data"`
+			}
+			if o.call(ctx, "GET", base+"/permission", nil, &pending) == nil {
+				for _, raw := range pending.Data {
+					var ev ocEvent
+					if json.Unmarshal(raw, &ev.Data) == nil {
+						askPermission(ev)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Read the durable native transcript to reconcile deltas missed by the event stream.
+func (o *OpenCode) finalText(ctx context.Context, base, messageID string) (string, error) {
+	path := base + "/message?order=desc&limit=100"
+	var text []string
+	for {
+		var page struct {
+			Data []struct {
+				ID      string `json:"id"`
+				Type    string `json:"type"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"data"`
+			Cursor struct {
+				Next *string `json:"next"`
+			} `json:"cursor"`
+		}
+		if err := o.call(ctx, "GET", path, nil, &page); err != nil {
+			return "", err
+		}
+		for _, m := range page.Data {
+			if m.ID == messageID {
+				for i, j := 0, len(text)-1; i < j; i, j = i+1, j-1 {
+					text[i], text[j] = text[j], text[i]
+				}
+				return strings.Join(text, "\n"), nil
+			}
+			if m.Type == "assistant" {
+				var parts []string
+				for _, p := range m.Content {
+					if p.Type == "text" {
+						parts = append(parts, p.Text)
+					}
+				}
+				if len(parts) > 0 {
+					text = append(text, strings.Join(parts, ""))
+				}
+			}
+		}
+		if page.Cursor.Next == nil || *page.Cursor.Next == "" {
+			return "", fmt.Errorf("OpenCode transcript did not contain the submitted message")
+		}
+		path = base + "/message?cursor=" + url.QueryEscape(*page.Cursor.Next)
+	}
+}

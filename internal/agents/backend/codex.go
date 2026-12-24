@@ -1,0 +1,203 @@
+package backend
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cuebo/cuebo-server/internal/config"
+)
+
+type Codex struct{ Config config.Agent }
+
+func (c *Codex) Close() error { return nil }
+
+func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
+	rpc, err := startRPC(c.Config.Command, c.Config.Workspace, "app-server")
+	if err != nil {
+		return err
+	}
+	defer rpc.Close()
+	setup, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	if err = rpc.call(setup, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.1.0"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
+		return err
+	}
+	if err = rpc.notify("initialized", map[string]any{}); err != nil {
+		return err
+	}
+	params := map[string]any{"cwd": c.Config.Workspace, "approvalPolicy": c.Config.ApprovalPolicy, "sandbox": "workspace-write"}
+	method := "thread/start"
+	if req.SessionID != "" {
+		method = "thread/resume"
+		params["threadId"] = req.SessionID
+	}
+	if c.Config.Model != "" {
+		params["model"] = c.Config.Model
+	}
+	var thread struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+	}
+	if err = rpc.call(setup, method, params, &thread); err != nil {
+		return err
+	}
+	if thread.Thread.ID == "" {
+		return fmt.Errorf("Codex returned no thread ID")
+	}
+	threadID := thread.Thread.ID
+	if err = sink.Session(threadID); err != nil {
+		return err
+	}
+	var turn struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	if err = rpc.call(setup, "turn/start", map[string]any{"threadId": threadID, "input": []any{map[string]any{"type": "text", "text": req.Text}}}, &turn); err != nil {
+		return err
+	}
+	if turn.Turn.ID == "" {
+		return fmt.Errorf("Codex returned no turn ID")
+	}
+	var askMu sync.Mutex
+	askCtx, stopQuestions := context.WithCancel(ctx)
+	defer stopQuestions()
+	ctxDone := ctx.Done()
+	var cancelDeadline <-chan time.Time
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-ctxDone:
+			ctxDone = nil
+			timer = time.NewTimer(12 * time.Second)
+			cancelDeadline = timer.C
+			go func() {
+				x, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = rpc.call(x, "turn/interrupt", map[string]any{"threadId": threadID, "turnId": turn.Turn.ID}, nil)
+			}()
+		case <-cancelDeadline:
+			return fmt.Errorf("Codex cancellation outcome is unconfirmed")
+		case f, ok := <-rpc.frames:
+			if !ok {
+				return fmt.Errorf("Codex exited before turn completion")
+			}
+			var p struct {
+				ThreadID string `json:"threadId"`
+				TurnID   string `json:"turnId"`
+				Delta    string `json:"delta"`
+				Turn     struct {
+					ID     string `json:"id"`
+					Status string `json:"status"`
+					Error  *struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				} `json:"turn"`
+				Item struct {
+					Type    string `json:"type"`
+					Command string `json:"command"`
+				} `json:"item"`
+			}
+			if err = json.Unmarshal(f.Params, &p); err != nil {
+				return err
+			}
+			if p.ThreadID != "" && p.ThreadID != threadID {
+				continue
+			}
+			if p.TurnID != "" && p.TurnID != turn.Turn.ID {
+				continue
+			}
+			if len(f.ID) > 0 {
+				go func(f rpcFrame) { askMu.Lock(); defer askMu.Unlock(); _ = c.answer(askCtx, rpc, f, sink) }(f)
+				continue
+			}
+			switch f.Method {
+			case "item/agentMessage/delta":
+				if err = sink.Text(p.Delta); err != nil {
+					return err
+				}
+			case "item/started":
+				if p.Item.Type == "commandExecution" {
+					if err = sink.Status("Running command: " + p.Item.Command); err != nil {
+						return err
+					}
+				}
+			case "turn/completed":
+				if p.Turn.ID != turn.Turn.ID {
+					continue
+				}
+				switch p.Turn.Status {
+				case "completed":
+					return nil
+				case "interrupted":
+					return context.Canceled
+				default:
+					if p.Turn.Error != nil {
+						return fmt.Errorf("Codex turn failed: %s", p.Turn.Error.Message)
+					}
+					return fmt.Errorf("Codex turn ended with status %s", p.Turn.Status)
+				}
+			}
+		}
+	}
+}
+
+func (c *Codex) answer(ctx context.Context, rpc *rpcClient, f rpcFrame, sink Sink) error {
+	switch f.Method {
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+		var p struct {
+			Command string `json:"command"`
+			Reason  string `json:"reason"`
+			Cwd     string `json:"cwd"`
+		}
+		_ = json.Unmarshal(f.Params, &p)
+		a, err := sink.Ask(ctx, Question{Prompt: strings.Join([]string{f.Method, p.Command, p.Cwd, p.Reason}, "\n"), Approval: true})
+		decision := "decline"
+		if err != nil {
+			decision = "cancel"
+		} else if a == "approve" {
+			decision = "accept"
+		} else if a == "approve-session" {
+			decision = "acceptForSession"
+		}
+		return rpc.reply(f.ID, map[string]any{"decision": decision})
+	case "item/tool/requestUserInput":
+		var p struct {
+			Questions []struct {
+				ID       string `json:"id"`
+				Question string `json:"question"`
+				Options  []struct {
+					Label string `json:"label"`
+				} `json:"options"`
+			} `json:"questions"`
+		}
+		if err := json.Unmarshal(f.Params, &p); err != nil {
+			return err
+		}
+		answers := map[string]any{}
+		for _, q := range p.Questions {
+			prompt := q.Question
+			for _, o := range q.Options {
+				prompt += "\n- " + o.Label
+			}
+			a, err := sink.Ask(ctx, Question{Prompt: prompt})
+			if err != nil {
+				return rpc.reply(f.ID, map[string]any{"answers": answers})
+			}
+			answers[q.ID] = map[string]any{"answers": []string{a}}
+		}
+		return rpc.reply(f.ID, map[string]any{"answers": answers})
+	default:
+		return rpc.reject(f.ID)
+	}
+}

@@ -1,0 +1,13 @@
+/bin/
+/.state/
+/config.local.json
+/evidence/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
+
+/cuebo-server
+/cuebo-client

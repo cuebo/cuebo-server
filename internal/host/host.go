@@ -1,0 +1,133 @@
+// Package host provides the shared HTTP boundary for independently mounted modules.
+// It has no dependency on A2A or any native agent implementation.
+package host
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const Version = "0.1.0"
+
+type Route struct {
+	Pattern string
+	Handler http.Handler
+	Public  bool
+}
+type Capability struct {
+	ID        string   `json:"id"`
+	Version   string   `json:"version"`
+	Endpoints []string `json:"endpoints"`
+}
+type Module interface {
+	Capability() Capability
+	Routes() []Route
+	Close(context.Context) error
+}
+
+// Origin uses the actual HTTP authority so SSH local-port forwarding preserves
+// Agent Card origins. Forwarded headers are deliberately not trusted.
+func Origin(r *http.Request) (string, error) {
+	host := r.Host
+	h, _, err := net.SplitHostPort(host)
+	if err != nil {
+		return "", fmt.Errorf("Host must include a port")
+	}
+	ip := net.ParseIP(h)
+	if h != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		return "", fmt.Errorf("Host must be a loopback authority")
+	}
+	return "http://" + host, nil
+}
+
+func identity(dir, name string) (string, error) {
+	p := filepath.Join(dir, name)
+	if b, err := os.ReadFile(p); err == nil {
+		v := strings.TrimSpace(string(b))
+		if v == "" {
+			return "", fmt.Errorf("empty %s", p)
+		}
+		if err = os.Chmod(p, 0600); err != nil {
+			return "", err
+		}
+		return v, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	v := hex.EncodeToString(b[:])
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", err
+	}
+	_, err = f.WriteString(v + "\n")
+	closeErr := f.Close()
+	if err != nil {
+		return "", err
+	}
+	return v, closeErr
+}
+
+func New(dir string, modules ...Module) (http.Handler, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	token, err := identity(dir, "token")
+	if err != nil {
+		return nil, err
+	}
+	id, err := identity(dir, "host-id")
+	if err != nil {
+		return nil, err
+	}
+	auth := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="cuebo-server"`)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "version": Version})
+	})
+	capabilities := []Capability{}
+	for _, m := range modules {
+		capabilities = append(capabilities, m.Capability())
+		for _, route := range m.Routes() {
+			handler := route.Handler
+			if !route.Public {
+				handler = auth(handler)
+			}
+			mux.Handle(route.Pattern, handler)
+		}
+	}
+	mux.Handle("GET /v1/capabilities", auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"hostId": id, "version": Version, "modules": capabilities})
+	})))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := Origin(r); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		mux.ServeHTTP(w, r)
+	}), nil
+}

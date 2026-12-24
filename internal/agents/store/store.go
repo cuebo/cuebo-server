@@ -1,0 +1,174 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	_ "modernc.org/sqlite"
+)
+
+type Store struct{ db *sql.DB }
+
+func Open(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	p := filepath.Join(dir, "gateway.db")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	f.Close()
+	if err = os.Chmod(p, 0600); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", p)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+CREATE TABLE IF NOT EXISTS tasks (agent TEXT NOT NULL, id TEXT PRIMARY KEY, context_id TEXT NOT NULL, body BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS messages (agent TEXT NOT NULL, id TEXT NOT NULL, hash TEXT NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY(agent,id));
+CREATE TABLE IF NOT EXISTS sessions (agent TEXT NOT NULL, context_id TEXT NOT NULL, native_id TEXT NOT NULL, PRIMARY KEY(agent,context_id));
+CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, body BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS task_agent ON tasks(agent);`)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) Get(agent string, id a2a.TaskID) (*a2a.Task, error) {
+	var body []byte
+	err := s.db.QueryRow(`SELECT body FROM tasks WHERE agent=? AND id=?`, agent, id).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, a2a.ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	var t a2a.Task
+	err = json.Unmarshal(body, &t)
+	return &t, err
+}
+
+func (s *Store) All(agent string) ([]*a2a.Task, error) {
+	rows, err := s.db.Query(`SELECT body FROM tasks WHERE agent=? ORDER BY rowid DESC`, agent)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []*a2a.Task{}
+	for rows.Next() {
+		var b []byte
+		if err = rows.Scan(&b); err != nil {
+			return nil, err
+		}
+		var t a2a.Task
+		if err = json.Unmarshal(b, &t); err != nil {
+			return nil, err
+		}
+		result = append(result, &t)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) Duplicate(agent, id, hash string) (*a2a.Task, error) {
+	var oldHash, task string
+	err := s.db.QueryRow(`SELECT hash,task_id FROM messages WHERE agent=? AND id=?`, agent, id).Scan(&oldHash, &task)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if oldHash != hash {
+		return nil, fmt.Errorf("message ID reused with different content: %w", a2a.ErrInvalidParams)
+	}
+	return s.Get(agent, a2a.TaskID(task))
+}
+
+// Accept atomically registers the message and stores the task before native dispatch.
+func (s *Store) Accept(agent, messageID, hash string, task *a2a.Task) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`INSERT INTO messages(agent,id,hash,task_id) VALUES(?,?,?,?)`, agent, messageID, hash, task.ID); err != nil {
+		return err
+	}
+	if err = save(tx, agent, task, task); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func save(tx *sql.Tx, agent string, t *a2a.Task, event a2a.Event) error {
+	b, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`INSERT INTO tasks(agent,id,context_id,body) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body`, agent, t.ID, t.ContextID, b); err != nil {
+		return err
+	}
+	b, err = json.Marshal(a2a.StreamResponse{Event: event})
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO events(task_id,body) VALUES(?,?)`, t.ID, b)
+	return err
+}
+
+func (s *Store) Save(agent string, task *a2a.Task, event a2a.Event) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = save(tx, agent, task, event); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Session(agent, contextID string) (string, error) {
+	var id string
+	err := s.db.QueryRow(`SELECT native_id FROM sessions WHERE agent=? AND context_id=?`, agent, contextID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+func (s *Store) SaveSession(agent, contextID, id string) error {
+	_, err := s.db.Exec(`INSERT INTO sessions(agent,context_id,native_id) VALUES(?,?,?) ON CONFLICT(agent,context_id) DO UPDATE SET native_id=excluded.native_id`, agent, contextID, id)
+	return err
+}
+
+// A process restart does not prove a native task completed. Never redispatch it automatically.
+func (s *Store) MarkInterrupted(agent string) error {
+	tasks, err := s.All(agent)
+	if err != nil {
+		return err
+	}
+	for _, t := range tasks {
+		if !t.Status.State.Terminal() {
+			now := time.Now().UTC()
+			t.Status = a2a.TaskStatus{State: a2a.TaskStateFailed, Timestamp: &now, Message: a2a.NewMessageForTask(a2a.MessageRoleAgent, t, a2a.NewTextPart("Gateway restarted; native execution outcome is unconfirmed. The request was not resent. Start a new task in this context after checking the native session."))}
+			if err = s.Save(agent, t, t); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

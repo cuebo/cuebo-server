@@ -1,0 +1,8 @@
+{
+  "listen": "127.0.0.1:7340",
+  "data_dir": ".state",
+  "agents": [
+    {"id": "codex", "backend": "codex", "workspace": ".", "approval_policy": "on-request"},
+    {"id": "opencode", "backend": "opencode", "workspace": ".", "endpoint": "http://127.0.0.1:4096", "password_env": "OPENCODE_SERVER_PASSWORD"}
+  ]
+}

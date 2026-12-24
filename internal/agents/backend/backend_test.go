@@ -1,0 +1,238 @@
+package backend
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cuebo/cuebo-server/internal/config"
+)
+
+type captureSink struct {
+	mu            sync.Mutex
+	text, session string
+	questions     int
+	question      Question
+	approval      string
+}
+
+func (s *captureSink) Session(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.session = id
+	return nil
+}
+func (s *captureSink) Text(d string) error { s.mu.Lock(); defer s.mu.Unlock(); s.text += d; return nil }
+func (s *captureSink) ReplaceText(d string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.text = d
+	return nil
+}
+func (*captureSink) Status(string) error { return nil }
+func (s *captureSink) Ask(ctx context.Context, q Question) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.questions++
+	s.question = q
+	return s.approval, nil
+}
+
+// The test binary becomes a native JSON-RPC peer in a child process.
+func TestMain(m *testing.M) {
+	if os.Getenv("CUEBO_CODEX_FIXTURE") == "1" {
+		codexPeer()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+func codexPeer() {
+	enc := json.NewEncoder(os.Stdout)
+	scan := bufio.NewScanner(os.Stdin)
+	send := func(v any) { _ = enc.Encode(v) }
+	turn := "turn-1"
+	thread := "thread-1"
+	completed := func(status string) {
+		send(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": thread, "turn": map[string]any{"id": turn, "status": status}}})
+	}
+	for scan.Scan() {
+		var f rpcFrame
+		if json.Unmarshal(scan.Bytes(), &f) != nil {
+			os.Exit(2)
+		}
+		switch f.Method {
+		case "initialize":
+			send(map[string]any{"id": f.ID, "result": map[string]any{}})
+		case "initialized":
+		case "thread/start", "thread/resume":
+			send(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]string{"id": thread}}})
+		case "turn/start":
+			send(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]string{"id": turn}}})
+			if strings.Contains(string(f.Params), "block") {
+				continue
+			}
+			send(map[string]any{"id": 1000, "method": "item/commandExecution/requestApproval", "params": map[string]string{"threadId": thread, "turnId": turn, "command": "echo fixture", "cwd": "/workspace"}})
+		case "turn/interrupt":
+			_ = os.WriteFile(os.Getenv("CUEBO_CANCEL_MARKER"), []byte("interrupted"), 0600)
+			send(map[string]any{"id": f.ID, "result": map[string]any{}})
+			completed("interrupted")
+		default:
+			if string(f.ID) == "1000" {
+				var r struct {
+					Decision string `json:"decision"`
+				}
+				_ = json.Unmarshal(f.Result, &r)
+				if r.Decision != "accept" {
+					os.Exit(3)
+				}
+				send(map[string]any{"method": "item/agentMessage/delta", "params": map[string]string{"threadId": thread, "turnId": turn, "delta": "native answer"}})
+				completed("completed")
+			}
+		}
+	}
+}
+
+func TestCodexNativeApprovalAndResume(t *testing.T) {
+	t.Setenv("CUEBO_CODEX_FIXTURE", "1")
+	b := &Codex{Config: config.Agent{Command: os.Args[0], Workspace: t.TempDir(), ApprovalPolicy: "on-request"}}
+	s := &captureSink{approval: "approve"}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := b.Run(ctx, Request{SessionID: "thread-1", MessageID: "message-1", Text: "hello"}, s); err != nil {
+		t.Fatal(err)
+	}
+	if s.text != "native answer" || s.session != "thread-1" || s.questions != 1 || !s.question.Approval {
+		t.Fatalf("bad native translation: %+v", s)
+	}
+}
+
+func TestCodexCancelInterruptsNativeTurn(t *testing.T) {
+	t.Setenv("CUEBO_CODEX_FIXTURE", "1")
+	marker := filepath.Join(t.TempDir(), "interrupt")
+	t.Setenv("CUEBO_CANCEL_MARKER", marker)
+	b := &Codex{Config: config.Agent{Command: os.Args[0], Workspace: t.TempDir(), ApprovalPolicy: "on-request"}}
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &captureSink{}
+	done := make(chan error, 1)
+	go func() { done <- b.Run(ctx, Request{Text: "block"}, s) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		ready := s.session != ""
+		s.mu.Unlock()
+		if ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("native setup timed out")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Session is saved before turn/start; allow the native peer to acknowledge it.
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("native cancellation timed out")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("turn/interrupt did not reach the native peer")
+	}
+}
+
+func TestOpenCodeRecoversFromEventDisconnectWithoutResending(t *testing.T) {
+	var prompts int
+	var message string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/info", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"data":{}}`) })
+	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"data":{"id":"ses_fixture"}}`) })
+	mux.HandleFunc("GET /api/event", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"type\":\"server.connected\"}\n\n")
+		w.(http.Flusher).Flush()
+	})
+	mux.HandleFunc("POST /api/session/ses_fixture/prompt", func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		message = "msg_fixture"
+		prompts++
+		fmt.Fprint(w, `{"data":{"id":"msg_fixture"}}`)
+	})
+	mux.HandleFunc("GET /api/session/ses_fixture", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"outcome": "succeeded", "time": map[string]int64{"busy": time.Now().Add(-time.Second).UnixMilli(), "idle": time.Now().UnixMilli()}}})
+	})
+	mux.HandleFunc("GET /api/session/ses_fixture/message", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"id": "assistant", "type": "assistant", "content": []any{map[string]string{"type": "text", "text": "durable answer"}}}, map[string]string{"id": message, "type": "user"}}, "cursor": map[string]any{"next": nil}})
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	b := &OpenCode{Config: config.Agent{Endpoint: server.URL, Workspace: t.TempDir()}}
+	s := &captureSink{}
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	if err := b.Run(ctx, Request{MessageID: "unique-message", Text: "hello"}, s); err != nil {
+		t.Fatal(err)
+	}
+	if prompts != 1 || s.text != "durable answer" || s.session != "ses_fixture" {
+		t.Fatalf("bad recovery: prompts=%d sink=%+v", prompts, s)
+	}
+}
+
+func TestOpenCodePermissionRoundTrip(t *testing.T) {
+	replied := make(chan struct{})
+	var decision string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/info", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"data":{}}`) })
+	mux.HandleFunc("POST /api/session/ses_fixture/prompt", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"data":{"id":"msg_fixture"}}`) })
+	mux.HandleFunc("GET /api/event", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"type\":\"permission.asked\",\"data\":{\"sessionID\":\"ses_fixture\",\"id\":\"permission1\",\"action\":\"shell\",\"resources\":[\"echo hi\"]}}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-replied:
+			fmt.Fprint(w, "data: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_fixture\"}}\n\n")
+		case <-r.Context().Done():
+		}
+	})
+	mux.HandleFunc("POST /api/session/ses_fixture/permission/permission1/reply", func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Decision string `json:"decision"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		decision = p.Decision
+		close(replied)
+		w.WriteHeader(204)
+	})
+	h := "msg_fixture"
+	mux.HandleFunc("GET /api/session/ses_fixture/message", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"type": "assistant", "content": []any{map[string]string{"type": "text", "text": "approved answer"}}}, map[string]string{"id": h, "type": "user"}}, "cursor": map[string]any{}})
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	s := &captureSink{approval: "approve-session"}
+	b := &OpenCode{Config: config.Agent{Endpoint: server.URL}}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := b.Run(ctx, Request{SessionID: "ses_fixture", MessageID: "message", Text: "hello"}, s); err != nil {
+		t.Fatal(err)
+	}
+	if decision != "always" || s.questions != 1 || s.text != "approved answer" {
+		t.Fatalf("bad permission round trip: %s %+v", decision, s)
+	}
+}
