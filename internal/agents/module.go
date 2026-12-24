@@ -68,6 +68,15 @@ func (m *Module) Capability() host.Capability {
 	return host.Capability{ID: "agents", Version: host.Version, Endpoints: m.cards}
 }
 func (m *Module) Routes() []host.Route { return m.routes }
+func (m *Module) ActiveOperations() int {
+	n := 0
+	for _, s := range m.services {
+		s.mu.Lock()
+		n += len(s.runs)
+		s.mu.Unlock()
+	}
+	return n
+}
 func (m *Module) Close(ctx context.Context) error {
 	var first error
 	for _, s := range m.services {

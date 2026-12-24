@@ -16,6 +16,7 @@ import (
 	"github.com/cuebo/cuebo-server/internal/agents/store"
 	"github.com/cuebo/cuebo-server/internal/config"
 	"github.com/cuebo/cuebo-server/internal/host"
+	"github.com/cuebo/cuebo-server/internal/service"
 )
 
 func main() {
@@ -25,6 +26,9 @@ func main() {
 	}
 }
 func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "service" {
+		return service.Run(os.Args[2:], os.Stdout)
+	}
 	path := flag.String("config", "config.local.json", "server configuration file")
 	version := flag.Bool("version", false, "print server version")
 	flag.Parse()

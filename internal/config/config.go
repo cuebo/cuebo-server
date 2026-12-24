@@ -80,7 +80,7 @@ func Load(path string) (Config, error) {
 		if a.Backend == "codex" && a.ApprovalPolicy != "on-request" && a.ApprovalPolicy != "untrusted" && a.ApprovalPolicy != "never" {
 			return c, fmt.Errorf("invalid approval_policy for %s", a.ID)
 		}
-		if a.Backend == "opencode" {
+		if a.Backend == "opencode" && a.Endpoint != "" {
 			u, e := url.Parse(a.Endpoint)
 			if e != nil || u.Scheme != "http" || net.ParseIP(u.Hostname()) == nil || !net.ParseIP(u.Hostname()).IsLoopback() || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" {
 				return c, fmt.Errorf("opencode endpoint must be a loopback HTTP origin")

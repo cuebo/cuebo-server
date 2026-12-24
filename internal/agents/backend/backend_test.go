@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -50,11 +51,56 @@ func (s *captureSink) Ask(ctx context.Context, q Question) (string, error) {
 
 // The test binary becomes a native JSON-RPC peer in a child process.
 func TestMain(m *testing.M) {
+	if os.Getenv("CUEBO_OPENCODE_FIXTURE") == "1" {
+		managedOpenCodePeer()
+		os.Exit(0)
+	}
 	if os.Getenv("CUEBO_CODEX_FIXTURE") == "1" {
 		codexPeer()
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+func managedOpenCodePeer() {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		os.Exit(2)
+	}
+	fmt.Println("server listening on http://" + listener.Addr().String())
+	// Like configured OpenCode, this peer never prints its supplied password.
+	_ = http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, password, ok := r.BasicAuth()
+		if !ok || user != "opencode" || password != os.Getenv("OPENCODE_SERVER_PASSWORD") {
+			w.WriteHeader(401)
+			return
+		}
+		fmt.Fprint(w, `{"data":{}}`)
+	}))
+}
+
+func TestManagedOpenCodeStartsWithoutLoggingPassword(t *testing.T) {
+	t.Setenv("CUEBO_OPENCODE_FIXTURE", "1")
+	b := &OpenCode{Config: config.Agent{Command: os.Args[0], Workspace: t.TempDir()}}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := b.ensureManaged(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pid := b.managed.Process.Pid
+	var info map[string]any
+	if err := b.call(ctx, "GET", "/api/info", nil, &info); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ensureManaged(ctx); err != nil || b.managed.Process.Pid != pid {
+		t.Fatal("managed service was not reused", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ensureManaged(ctx); err == nil {
+		t.Fatal("closed backend restarted")
+	}
 }
 func codexPeer() {
 	enc := json.NewEncoder(os.Stdout)

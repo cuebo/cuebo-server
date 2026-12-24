@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cuebo/cuebo-server/internal/config"
@@ -19,11 +21,15 @@ import (
 
 // OpenCode targets the native v2 HTTP API. The OpenCode server owns execution.
 type OpenCode struct {
-	Config config.Agent
-	Client *http.Client
+	Config        config.Agent
+	Client        *http.Client
+	managedMu     sync.Mutex
+	managed       *exec.Cmd
+	managedDone   chan error
+	managedClosed bool
+	connection    atomic.Pointer[ocConnection]
 }
 
-func (o *OpenCode) Close() error { return nil }
 func (o *OpenCode) client() *http.Client {
 	if o.Client != nil {
 		return o.Client
@@ -39,14 +45,20 @@ func (o *OpenCode) request(ctx context.Context, method, path string, body any) (
 		}
 		r = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(o.Config.Endpoint, "/")+path, r)
+	endpoint, password := o.Config.Endpoint, ""
+	if connection := o.connection.Load(); connection != nil {
+		endpoint, password = connection.endpoint, connection.password
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(endpoint, "/")+path, r)
 	if err != nil {
 		return nil, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if o.Config.PasswordEnv != "" {
+	if password != "" {
+		req.SetBasicAuth("opencode", password)
+	} else if o.Config.PasswordEnv != "" {
 		password, ok := os.LookupEnv(o.Config.PasswordEnv)
 		if !ok || password == "" {
 			return nil, fmt.Errorf("OpenCode password environment variable %s is unset", o.Config.PasswordEnv)
@@ -136,6 +148,9 @@ func readSSE(ctx context.Context, body io.ReadCloser, out chan<- ocPacket) {
 }
 
 func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
+	if err := o.ensureManaged(ctx); err != nil {
+		return err
+	}
 	var info map[string]any
 	if err := o.call(ctx, "GET", "/api/info", nil, &info); err != nil {
 		return fmt.Errorf("OpenCode v2 server is required: %w", err)

@@ -18,13 +18,28 @@ Cuebo 的模块化 Go 服务端。首个模块将 **Codex 和 OpenCode** 暴露�
 
 ## 环境
 
-- Go 1.26+；首批支持 macOS / Linux，无需 CGO。
+- 下载预编译包即可运行，支持 macOS / Linux 的 arm64 和 amd64，无需 Go 或 CGO。源码构建需要 Go 1.26+。
 - Codex：安装支持 `codex app-server` 的 CLI，并在服务端配置有效的登录和模型。
-- OpenCode：已运行的 v2 原生 API 服务；验证版本为 2.6.4。旧版 v1 API 不在本版支持范围内。
+- OpenCode：安装并配置 v2 CLI；验证版本为 2.6.4。旧版 v1 API 不在本版支持范围内。
 
-Codex 由服务端按回合启动 app-server 并保存线程映射。OpenCode 当前连接独立运行的 `opencode serve`，网关不修改其全局配置，也不负责安装或升级它。
+Codex 由服务端按回合启动 app-server 并保存线程映射。OpenCode 的 `endpoint` 留空时，由服务端自动启动并管理 `opencode serve`，随机生成内部密码；也可连接已有的原生 API 服务。不会安装或升级原生 CLI，也不会修改其全局配置。
 
-## 启动
+## 安装预编译版本
+
+从 [Releases](https://github.com/cuebo/cuebo-server/releases) 下载对应平台的压缩包及 `SHA256SUMS`，校验后解压。App 的实验性远程 Agent 页面也能通过已配置的 SSH 环境完成下载、校验和安装。
+
+```sh
+./cuebo-server service install --backend codex --workspace /absolute/project --port 7340
+./cuebo-server service status
+# 添加 OpenCode，可复用同一服务和端口；配置更新需要等待当前任务完成。
+./cuebo-server service install --backend opencode --workspace /absolute/project --port 7340
+```
+
+默认目录为 `~/.local/share/cuebo-server`。安装优先注册 macOS 用户 launchd / Linux systemd --user；宿主不支持时退回脱离 SSH 的后台进程，返回 `serviceMode: detached`，该模式不保证重启或注销后自动恢复。原生 Agent 必须已安装、登录并配置模型。不会要求管理员权限。
+
+`service connection --backend codex` 只返回连接信息；原生客户端建立私密连接时可显式加 `--credentials` 取得 Bearer Token。不要将这个输出交给模型或保存到对话。App 将其直接写入系统凭据存储。
+
+## 源码启动
 
 ```sh
 go build -o bin/cuebo-server ./cmd/cuebo-server
@@ -34,7 +49,7 @@ cp config.example.json config.local.json
 
 编辑 `config.local.json`：为每个 Agent 设置工作目录，按需设置 Codex `command`（支持绝对路径）和 `model`。模型必须是当前登录账号可用的模型，不会自动切换提供方。`listen` 支持 `127.0.0.1:0` 自动分配端口。
 
-OpenCode 可以在另一终端运行：
+示例配置中的 OpenCode `endpoint` 可设为空以自动管理。也可以在另一终端运行独立服务：
 
 ```sh
 # 按自己的部署方式提供 OpenCode 服务密码；两个进程使用同一个值。
@@ -95,12 +110,13 @@ cmd/cuebo-server/          服务入口与进程生命周期
 cmd/cuebo-client/          官方 SDK 的标准 A2A 示例客户端
 internal/host/            通用路由、认证、Host ID、模块接口、目录锁
 internal/config/          本地部署配置
+internal/service/         用户级安装、进程管理与私密连接信息
 internal/agents/          Agent 任务管理、会话与 A2A 协议适配
 internal/agents/backend/  Codex app-server / OpenCode v2 原生适配
 internal/agents/store/    Agent 模块的 SQLite 存储
 ```
 
-基础接口是 `host.Module`：提供能力描述、路由和关闭方法。新增服务模块无需依赖 A2A，也无需修改 Agent 适配器。`GET /healthz` 用于存活检查；经过认证的 `GET /v1/capabilities` 用于服务端模块发现，**不是 Agent 任务协议的必要步骤**。
+基础接口是 `host.Module`：提供能力描述、路由和关闭方法。新增服务模块无需依赖 A2A，也无需修改 Agent 适配器。`GET /healthz` 用于存活检查；认证后的 `GET /v1/status` 返回版本及活动操作数，用于安装更新检查；经过认证的 `GET /v1/capabilities` 用于服务端模块发现，**不是 Agent 任务协议的必要步骤**。
 
 ## 验证
 

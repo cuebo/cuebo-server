@@ -1,0 +1,108 @@
+package service
+
+import (
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/cuebo/cuebo-server/internal/config"
+)
+
+func fakeCommand(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "codex")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	return path
+}
+func TestConfigureCreatesPrivateManagedConfiguration(t *testing.T) {
+	command := fakeCommand(t)
+	root := t.TempDir()
+	workspace := t.TempDir()
+	if err := Configure(root, "codex", workspace, 7340); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(filepath.Join(root, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agents[0].Command != command || cfg.Agents[0].Workspace != workspace {
+		t.Fatal(cfg)
+	}
+	st, _ := os.Stat(filepath.Join(root, "config.json"))
+	if st.Mode().Perm() != 0600 {
+		t.Fatal("configuration is not private")
+	}
+	if err = Configure(root, "invalid", workspace, 7340); err == nil {
+		t.Fatal("unsupported backend was accepted")
+	}
+}
+
+func TestConfigureNeverChangesActiveServer(t *testing.T) {
+	command := fakeCommand(t)
+	root := t.TempDir()
+	workspace := t.TempDir()
+	data := filepath.Join(root, "data")
+	_ = os.MkdirAll(data, 0700)
+	_ = os.WriteFile(filepath.Join(data, "token"), []byte("private-token"), 0600)
+	_ = os.WriteFile(filepath.Join(data, "host-id"), []byte("host-id"), 0600)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer private-token" {
+			w.WriteHeader(401)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(Status{HostID: "host-id", Version: "0.2.0", PID: os.Getpid(), Active: 1})
+	}))
+	defer server.Close()
+	address := strings.TrimPrefix(server.URL, "http://")
+	_, portString, _ := net.SplitHostPort(address)
+	port, _ := strconv.Atoi(portString)
+	cfg := config.Config{Listen: address, DataDir: data, Agents: []config.Agent{{ID: "codex", Backend: "codex", Command: command, Workspace: workspace, ApprovalPolicy: "on-request"}}}
+	path := filepath.Join(root, "config.json")
+	if err := writeJSON(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(path)
+	if err := Configure(root, "codex", t.TempDir(), port); err == nil {
+		t.Fatal("active configuration changed")
+	}
+	after, _ := os.ReadFile(path)
+	if string(before) != string(after) {
+		t.Fatal("configuration changed despite active work")
+	}
+}
+
+func TestConnectionDoesNotExposeTokenByDefault(t *testing.T) {
+	command := fakeCommand(t)
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	_ = os.MkdirAll(data, 0700)
+	_ = os.WriteFile(filepath.Join(data, "token"), []byte("private-token"), 0600)
+	_ = os.WriteFile(filepath.Join(data, "host-id"), []byte("host-id"), 0600)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(Status{HostID: "host-id", Version: "0.2.0", PID: os.Getpid()})
+	}))
+	defer server.Close()
+	cfg := config.Config{Listen: strings.TrimPrefix(server.URL, "http://"), DataDir: data, Agents: []config.Agent{{ID: "codex", Backend: "codex", Command: command, Workspace: t.TempDir(), ApprovalPolicy: "on-request"}}}
+	_ = writeJSON(filepath.Join(root, "config.json"), cfg)
+	c, err := Connect(root, "codex", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Token != "" {
+		t.Fatal("connection leaked token")
+	}
+	c, err = Connect(root, "codex", true)
+	if err != nil || c.Token != "private-token" {
+		t.Fatal("private setup could not read token", err)
+	}
+}

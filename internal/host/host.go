@@ -16,7 +16,7 @@ import (
 	"strings"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 type Route struct {
 	Pattern string
@@ -33,6 +33,9 @@ type Module interface {
 	Routes() []Route
 	Close(context.Context) error
 }
+
+// ActivityProvider lets host-level lifecycle operations avoid interrupting work.
+type ActivityProvider interface{ ActiveOperations() int }
 
 // Origin uses the actual HTTP authority so SSH local-port forwarding preserves
 // Agent Card origins. Forwarded headers are deliberately not trusted.
@@ -121,6 +124,16 @@ func New(dir string, modules ...Module) (http.Handler, error) {
 	mux.Handle("GET /v1/capabilities", auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"hostId": id, "version": Version, "modules": capabilities})
+	})))
+	mux.Handle("GET /v1/status", auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		active := 0
+		for _, m := range modules {
+			if p, ok := m.(ActivityProvider); ok {
+				active += p.ActiveOperations()
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"hostId": id, "version": Version, "pid": os.Getpid(), "activeOperations": active})
 	})))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, err := Origin(r); err != nil {
