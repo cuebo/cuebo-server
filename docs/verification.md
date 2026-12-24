@@ -75,3 +75,10 @@ Linux 原生测试由仓库 CI 单独执行；交叉编译成功不等同于已�
 - [官方 A2A Go SDK](https://github.com/a2aproject/a2a-go)
 - [Codex app-server](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md)
 - [OpenCode 原生服务 API](https://opencode.ai/docs/build/api)
+
+## v0.4.0 additions
+
+- `go test -race ./...` and `go vet ./...` cover standard JSON-RPC / REST binary attachment round trips, 16 MiB limits, workspace boundary checks, native model selection and OpenCode form responses.
+- Form tests cover both nested `form.created` SSE delivery and missed-event recovery through the native pending-form API. A local OpenCode v2.6.4 API probe separately confirmed form creation, listing, reply and answered-state schemas.
+- A detached-observer test completes one native task and replays 205 ordered native progress records over the authenticated event API, including pagination and SQLite reopen persistence. Backend tests verify Codex public reasoning-summary and command events plus OpenCode reasoning/tool event mapping.
+- Native protocol fixtures are used for repeatable tests; these do not claim a real model produced the fixture output. App lifecycle and release-package verification are recorded separately by the App release workflow.

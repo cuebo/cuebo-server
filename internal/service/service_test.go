@@ -107,3 +107,23 @@ func TestConnectionDoesNotExposeTokenByDefault(t *testing.T) {
 		t.Fatal("private setup could not read token", err)
 	}
 }
+
+func TestConfigureUpgradePreservesNativeSettings(t *testing.T) {
+	command := fakeCommand(t)
+	root := t.TempDir()
+	workspace := t.TempDir()
+	cfg := config.Config{Listen: "127.0.0.1:7340", DataDir: filepath.Join(root, "data"), Agents: []config.Agent{{ID: "codex", Backend: "codex", Command: command, Workspace: workspace, Model: "chosen-native-model", ApprovalPolicy: "untrusted"}}}
+	if err := writeJSON(filepath.Join(root, "config.json"), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := Configure(root, "codex", workspace, 7340); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := config.Load(filepath.Join(root, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Agents[0].Model != "chosen-native-model" || saved.Agents[0].ApprovalPolicy != "untrusted" {
+		t.Fatalf("upgrade changed native settings: %+v", saved.Agents[0])
+	}
+}

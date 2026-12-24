@@ -161,7 +161,13 @@ func (p *Protocol) stream(ctx context.Context, id a2a.TaskID, subscribe bool) it
 					return
 				}
 			}
-			if !yield(&a2a.TaskStatusUpdateEvent{TaskID: t.ID, ContextID: t.ContextID, Status: t.Status}, nil) || Quiescent(t) {
+			status := t.Status
+			if progress := p.Service.latestProgress(t.ID); progress != nil && t.Status.State == a2a.TaskStateWorking {
+				part := a2a.NewDataPart(progress)
+				part.Metadata = map[string]any{progressURI: map[string]any{"type": "progress"}}
+				status.Message = a2a.NewMessageForTask(a2a.MessageRoleAgent, t, part)
+			}
+			if !yield(&a2a.TaskStatusUpdateEvent{TaskID: t.ID, ContextID: t.ContextID, Status: status}, nil) || Quiescent(t) {
 				return
 			}
 		}

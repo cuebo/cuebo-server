@@ -45,6 +45,7 @@ func (m *Module) add(id, backendName string, s *Service) {
 	m.services = append(m.services, s)
 	p := &Protocol{Service: s}
 	prefix := "/agents/" + id
+	m.routes = append(m.routes, host.Route{Pattern: "GET " + prefix + "/tasks/{task}/events", Handler: progressHandler(s)})
 	cardPath := prefix + a2asrv.WellKnownAgentCardPath
 	m.cards = append(m.cards, cardPath)
 	m.routes = append(m.routes, host.Route{Pattern: "GET " + prefix + "/models", Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -74,7 +75,7 @@ func (m *Module) add(id, backendName string, s *Service) {
 			}
 			card := &a2a.AgentCard{Name: id, Description: "Remote " + backendName + " agent", Version: host.Version,
 				SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(origin+prefix+"/a2a", a2a.TransportProtocolJSONRPC), a2a.NewAgentInterface(origin+prefix+"/rest", a2a.TransportProtocolHTTPJSON)},
-				Capabilities:        a2a.AgentCapabilities{Streaming: true, Extensions: []a2a.AgentExtension{{URI: structuredInputURI, Description: "Native agent questions as JSON Schema input"}, {URI: modelSelectionURI, Description: "Select a native model for each message", Params: map[string]any{"modelsUrl": origin + prefix + "/models"}}}}, DefaultInputModes: []string{"*/*"}, DefaultOutputModes: []string{"*/*"},
+				Capabilities:        a2a.AgentCapabilities{Streaming: true, Extensions: []a2a.AgentExtension{{URI: structuredInputURI, Description: "Native agent questions as JSON Schema input"}, {URI: progressURI, Description: "Durable native progress and replay", Params: map[string]any{"eventsBase": origin + prefix + "/tasks"}}, {URI: modelSelectionURI, Description: "Select a native model for each message", Params: map[string]any{"modelsUrl": origin + prefix + "/models"}}}}, DefaultInputModes: []string{"*/*"}, DefaultOutputModes: []string{"*/*"},
 				SecuritySchemes: a2a.NamedSecuritySchemes{"bearer": a2a.HTTPAuthSecurityScheme{Scheme: "bearer"}}, SecurityRequirements: a2a.SecurityRequirementsOptions{{"bearer": {}}},
 				Skills: []a2a.AgentSkill{{ID: "coding", Name: "Coding", Description: "Run coding tasks in the configured server workspace", Tags: []string{"coding", backendName}}}}
 			w.Header().Set("Content-Type", "application/json")

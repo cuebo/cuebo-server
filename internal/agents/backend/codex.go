@@ -23,7 +23,7 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 	defer rpc.Close()
 	setup, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	if err = rpc.call(setup, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.1.0"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
+	if err = rpc.call(setup, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.4.0"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
 		return err
 	}
 	if err = rpc.notify("initialized", map[string]any{}); err != nil {
@@ -82,6 +82,7 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 	var askMu sync.Mutex
 	askCtx, stopQuestions := context.WithCancel(ctx)
 	defer stopQuestions()
+	progress := &codexProgress{}
 	ctxDone := ctx.Done()
 	var cancelDeadline <-chan time.Time
 	var timer *time.Timer
@@ -134,6 +135,12 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 			}
 			if len(f.ID) > 0 {
 				go func(f rpcFrame) { askMu.Lock(); defer askMu.Unlock(); _ = c.answer(askCtx, rpc, f, sink) }(f)
+				continue
+			}
+			if handled, progressErr := progress.handle(f.Method, f.Params, sink); handled || progressErr != nil {
+				if progressErr != nil {
+					return progressErr
+				}
 				continue
 			}
 			switch f.Method {

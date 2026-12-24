@@ -93,7 +93,17 @@ func (o *OpenCode) call(ctx context.Context, method, path string, in, out any) e
 type ocEvent struct {
 	Type string `json:"type"`
 	Data struct {
-		SessionID string          `json:"sessionID"`
+		SessionID          string         `json:"sessionID"`
+		AssistantMessageID string         `json:"assistantMessageID"`
+		Ordinal            int            `json:"ordinal"`
+		Name               string         `json:"name"`
+		Text               string         `json:"text"`
+		Input              map[string]any `json:"input"`
+		Metadata           map[string]any `json:"metadata"`
+		Content            []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
 		ID        string          `json:"id"`
 		Delta     string          `json:"delta"`
 		Action    string          `json:"action"`
@@ -279,6 +289,7 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 		}
 		return sink.ReplaceText(text)
 	}
+	progress := &ocProgress{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -311,6 +322,12 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 				continue
 			}
 			if ev.Data.SessionID != sessionID {
+				continue
+			}
+			if handled, progressErr := progress.handle(ev, sink); handled || progressErr != nil {
+				if progressErr != nil {
+					return progressErr
+				}
 				continue
 			}
 			switch ev.Type {

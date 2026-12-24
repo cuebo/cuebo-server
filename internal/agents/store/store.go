@@ -38,7 +38,9 @@ CREATE TABLE IF NOT EXISTS tasks (agent TEXT NOT NULL, id TEXT PRIMARY KEY, cont
 CREATE TABLE IF NOT EXISTS messages (agent TEXT NOT NULL, id TEXT NOT NULL, hash TEXT NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY(agent,id));
 CREATE TABLE IF NOT EXISTS sessions (agent TEXT NOT NULL, context_id TEXT NOT NULL, native_id TEXT NOT NULL, PRIMARY KEY(agent,context_id));
 CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, body BLOB NOT NULL);
-CREATE INDEX IF NOT EXISTS task_agent ON tasks(agent);`)
+CREATE INDEX IF NOT EXISTS task_agent ON tasks(agent);
+CREATE TABLE IF NOT EXISTS progress_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, body BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS progress_task_seq ON progress_events(task_id,seq);`)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -171,4 +173,48 @@ func (s *Store) MarkInterrupted(agent string) error {
 		}
 	}
 	return nil
+}
+
+// Progress rows are append-only and independent of the HTTP observer lifetime.
+type ProgressRow struct {
+	Seq   int64           `json:"seq"`
+	Event json.RawMessage `json:"event"`
+}
+
+func (s *Store) AppendProgress(taskID a2a.TaskID, body []byte) (int64, error) {
+	result, err := s.db.Exec(`INSERT INTO progress_events(task_id,body) VALUES(?,?)`, taskID, body)
+	if err != nil {
+		return 0, err
+	}
+	return result.LastInsertId()
+}
+func (s *Store) Progress(taskID a2a.TaskID, after int64, limit int) ([]ProgressRow, bool, error) {
+	rows, err := s.db.Query(`SELECT seq,body FROM progress_events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?`, taskID, after, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	result := []ProgressRow{}
+	bytes := 0
+	limited := false
+	for rows.Next() {
+		var row ProgressRow
+		if err = rows.Scan(&row.Seq, &row.Event); err != nil {
+			return nil, false, err
+		}
+		if len(result) > 0 && bytes+len(row.Event) > 4<<20 {
+			limited = true
+			break
+		}
+		bytes += len(row.Event)
+		result = append(result, row)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, false, err
+	}
+	more := limited || len(result) > limit
+	if len(result) > limit {
+		result = result[:limit]
+	}
+	return result, more, nil
 }

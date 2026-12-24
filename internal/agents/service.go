@@ -37,6 +37,7 @@ type run struct {
 	answer    chan string
 	question  *backend.Question
 	canceling bool
+	progress  *backend.Progress
 }
 
 func New(ctx context.Context, id string, b backend.Backend, db *store.Store) (*Service, error) {

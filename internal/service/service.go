@@ -182,7 +182,12 @@ func Configure(root, backend, workspace string, port int) error {
 	for i, a := range cfg.Agents {
 		if a.ID == backend {
 			found = true
-			next.Model = a.Model
+			if a.Backend != backend {
+				return fmt.Errorf("existing agent ID uses a different backend")
+			}
+			next = a
+			next.Workspace = workspace
+			next.Command = command
 			changed = !reflect.DeepEqual(a, next)
 			cfg.Agents[i] = next
 		}
