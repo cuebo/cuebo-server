@@ -2,7 +2,7 @@
 
 Cuebo 的模块化 Go 服务端。首个模块将 **Codex 和 OpenCode** 暴露为标准 **A2A 1.0** Agent，App 可通过 SSH 隧道访问。
 
-服务端基础层不依赖 A2A。文件、终端等后续能力可作为独立模块加入，共享认证、HTTP 路由和生命周期。目前只实现 Agent 模块。
+服务端基础层不依赖 A2A。文件、终端等后续能力可作为独立模块加入，共享认证、HTTP 路由和生命周期。目前提供 Agent 与 App 工具桥接两个模块。
 
 ## 当前能力
 
@@ -13,6 +13,7 @@ Cuebo 的模块化 Go 服务端。首个模块将 **Codex 和 OpenCode** 暴露�
 - HTTP / SSE 断开只停止观察，Agent 在服务端继续运行。
 - 原生思考与工具/命令事件持久化，支持按游标完整补拉，便于 App 退出后恢复过程记录。详见 [事件日志扩展](docs/progress.md)。
 - 审批使用标准 `input-required` 状态；用带相同 `taskId` 的用户消息回复 `approve`、`approve-session` 或 `deny`。
+- 通过独立的 App 工具桥接模块，把 App 已启用、已授权的工具作为会话专属 MCP 服务交给 Codex / OpenCode，继续复用 App 的交互、权限和工具界面。详见 [App 工具桥接](docs/app-tools.md)。
 - 首次启动生成持久化 Host ID 和 Bearer Token；默认只监听回环地址。
 
 支持标准 A2A 文本与内联文件（Raw Part，含 `mediaType` / `filename`）。图片、PDF、文本、代码及其他文件会保存到服务端工作目录并交给原生 Agent；实际解析能力取决于模型和宿主工具。Codex 的常见图片使用原生 `localImage`，OpenCode 使用原生文件附件。不会自动下载客户端提供的文件 URL。
@@ -31,7 +32,7 @@ OpenCode v2 的 `form.created` 及待答表单查询已桥接为 `input-required
 - Codex：安装支持 `codex app-server` 的 CLI，并在服务端配置有效的登录和模型。
 - OpenCode：安装并配置 v2 CLI；验证版本为 2.6.4。旧版 v1 API 不在本版支持范围内。
 
-Codex 由服务端按回合启动 app-server 并保存线程映射。OpenCode 的 `endpoint` 留空时，由服务端自动启动并管理 `opencode serve`，随机生成内部密码；也可连接已有的原生 API 服务。不会安装或升级原生 CLI，也不会修改其全局配置。
+Codex 由服务端按回合启动 app-server 并保存线程映射。OpenCode 的 `endpoint` 留空时，由服务端自动启动并管理 `opencode serve`，随机生成内部密码；也可连接已有的原生 API 服务。不会安装或升级原生 CLI，也不会修改其全局配置。启用 App 工具时，OpenCode 使用独立的受管实例隔离每个会话的 MCP 工具目录，即使常规请求配置了外部 endpoint；因此宿主仍需安装 v2.6.4 或更高版本的 CLI。
 
 ## 安装预编译版本
 

@@ -1,7 +1,10 @@
 // Package backend contains native agent transports. Its types never cross the A2A boundary.
 package backend
 
-import "context"
+import (
+	"context"
+	"github.com/cuebo/cuebo-server/internal/apptools"
+)
 
 type File struct {
 	Name      string
@@ -10,12 +13,15 @@ type File struct {
 }
 
 type Request struct {
-	SessionID string
-	Model     string
-	MessageID string
-	Text      string
-	Files     []File
-	OutputDir string
+	Instruction    string
+	AppTools       *apptools.Broker
+	AppToolSession string
+	SessionID      string
+	Model          string
+	MessageID      string
+	Text           string
+	Files          []File
+	OutputDir      string
 }
 
 type Question struct {

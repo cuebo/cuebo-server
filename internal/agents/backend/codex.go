@@ -23,7 +23,7 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 	defer rpc.Close()
 	setup, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	if err = rpc.call(setup, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.4.2"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
+	if err = rpc.call(setup, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.5.0"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
 		return err
 	}
 	if err = rpc.notify("initialized", map[string]any{}); err != nil {
@@ -42,6 +42,19 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 	if model != "" {
 		params["model"] = model
 	}
+	if req.Instruction != "" {
+		params["developerInstructions"] = req.Instruction
+	}
+	if req.AppToolSession != "" {
+		endpoint, token, err := req.AppTools.MCP(req.AppToolSession)
+		if err != nil {
+			return err
+		}
+		// Only this scoped bridge delegates tool approval to the App. Native
+		// commands retain the configured Codex approval policy.
+		params["config"] = map[string]any{"mcp_servers": map[string]any{"cuebo_app": map[string]any{"url": endpoint, "http_headers": map[string]string{"Authorization": "Bearer " + token}, "tool_timeout_sec": 86400, "default_tools_approval_mode": "approve"}}}
+	}
+
 	var thread struct {
 		Thread struct {
 			ID string `json:"id"`

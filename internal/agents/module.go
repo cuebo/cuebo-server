@@ -10,6 +10,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/cuebo/cuebo-server/internal/agents/backend"
 	"github.com/cuebo/cuebo-server/internal/agents/store"
+	"github.com/cuebo/cuebo-server/internal/apptools"
 	"github.com/cuebo/cuebo-server/internal/config"
 	"github.com/cuebo/cuebo-server/internal/host"
 )
@@ -22,7 +23,7 @@ type Module struct {
 
 var _ host.Module = (*Module)(nil)
 
-func NewModule(ctx context.Context, cfg []config.Agent, db *store.Store) (*Module, error) {
+func NewModule(ctx context.Context, cfg []config.Agent, db *store.Store, appTools ...*apptools.Broker) (*Module, error) {
 	m := &Module{}
 	for _, cfg := range cfg {
 		var b backend.Backend
@@ -34,6 +35,9 @@ func NewModule(ctx context.Context, cfg []config.Agent, db *store.Store) (*Modul
 		s, err := New(ctx, cfg.ID, b, db)
 		if err != nil {
 			return nil, err
+		}
+		if len(appTools) > 0 {
+			s.appTools = appTools[0]
 		}
 		s.workspace = cfg.Workspace
 		m.add(cfg.ID, cfg.Backend, s)
@@ -78,6 +82,9 @@ func (m *Module) add(id, backendName string, s *Service) {
 				Capabilities:        a2a.AgentCapabilities{Streaming: true, Extensions: []a2a.AgentExtension{{URI: structuredInputURI, Description: "Native agent questions as JSON Schema input"}, {URI: progressURI, Description: "Durable native progress and replay", Params: map[string]any{"eventsBase": origin + prefix + "/tasks"}}, {URI: modelSelectionURI, Description: "Select a native model for each message", Params: map[string]any{"modelsUrl": origin + prefix + "/models"}}}}, DefaultInputModes: []string{"*/*"}, DefaultOutputModes: []string{"*/*"},
 				SecuritySchemes: a2a.NamedSecuritySchemes{"bearer": a2a.HTTPAuthSecurityScheme{Scheme: "bearer"}}, SecurityRequirements: a2a.SecurityRequirementsOptions{{"bearer": {}}},
 				Skills: []a2a.AgentSkill{{ID: "coding", Name: "Coding", Description: "Run coding tasks in the configured server workspace", Tags: []string{"coding", backendName}}}}
+			if s.appTools != nil {
+				card.Capabilities.Extensions = append(card.Capabilities.Extensions, a2a.AgentExtension{URI: apptools.Extension, Description: "Scoped App tools over the shared host bridge"})
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(card)
 		})},

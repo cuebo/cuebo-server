@@ -14,10 +14,12 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/cuebo/cuebo-server/internal/agents/backend"
 	"github.com/cuebo/cuebo-server/internal/agents/store"
+	"github.com/cuebo/cuebo-server/internal/apptools"
 )
 
 type Service struct {
 	id        string
+	appTools  *apptools.Broker
 	workspace string
 	backend   backend.Backend
 	store     *store.Store
@@ -147,6 +149,17 @@ func (s *Service) Submit(req *a2a.SendMessageRequest) (*a2a.Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	var appSession, appInstruction string
+	if meta, ok := req.Message.Metadata[apptools.Extension].(map[string]any); ok {
+		appSession, _ = meta["sessionId"].(string)
+		appInstruction, _ = meta["instruction"].(string)
+		if appSession == "" || s.appTools == nil {
+			return nil, a2a.ErrInvalidParams
+		}
+		if err := s.appTools.Bind(appSession, s.id+":"+contextID); err != nil {
+			return nil, fmt.Errorf("%s: %w", err, a2a.ErrInvalidParams)
+		}
+	}
 	t := &a2a.Task{ID: a2a.NewTaskID(), ContextID: contextID, History: []*a2a.Message{req.Message}, Artifacts: []*a2a.Artifact{}}
 	t.Status = a2a.NewStatusUpdateEvent(t, a2a.TaskStateSubmitted, nil).Status
 	if err = s.store.Accept(s.id, req.Message.ID, hash, t); err != nil {
@@ -155,7 +168,7 @@ func (s *Service) Submit(req *a2a.SendMessageRequest) (*a2a.Task, error) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	r := &run{id: t.ID, contextID: t.ContextID, task: t, cancel: cancel, done: make(chan struct{}), answer: make(chan string, 1)}
 	s.runs[t.ID] = r
-	go s.execute(ctx, r, backend.Request{SessionID: session, MessageID: req.Message.ID, Text: text, Model: model}, files)
+	go s.execute(ctx, r, backend.Request{SessionID: session, MessageID: req.Message.ID, Text: text, Model: model, AppTools: s.appTools, AppToolSession: appSession, Instruction: appInstruction}, files)
 	return clone(t), nil
 }
 

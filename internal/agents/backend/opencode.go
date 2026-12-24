@@ -21,6 +21,10 @@ import (
 
 // OpenCode targets the native v2 HTTP API. The OpenCode server owns execution.
 type OpenCode struct {
+	toolInstances map[string]*OpenCode
+	toolInstance  bool
+	toolClosed    bool
+	toolMu        sync.Mutex
 	Config        config.Agent
 	Client        *http.Client
 	managedMu     sync.Mutex
@@ -159,8 +163,50 @@ func readSSE(ctx context.Context, body io.ReadCloser, out chan<- ocPacket) {
 }
 
 func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
+	if req.AppToolSession != "" && !o.toolInstance {
+		o.toolMu.Lock()
+		if o.toolClosed {
+			o.toolMu.Unlock()
+			return fmt.Errorf("OpenCode service is closed")
+		}
+		if o.toolInstances == nil {
+			o.toolInstances = map[string]*OpenCode{}
+		}
+		child := o.toolInstances[req.AppToolSession]
+		if child == nil {
+			if len(o.toolInstances) >= 32 {
+				o.toolMu.Unlock()
+				return fmt.Errorf("App tool runtime limit reached")
+			}
+			cfg := o.Config
+			cfg.Endpoint = ""
+			cfg.PasswordEnv = ""
+			child = &OpenCode{Config: cfg, toolInstance: true}
+			o.toolInstances[req.AppToolSession] = child
+		}
+		o.toolMu.Unlock()
+		return child.Run(ctx, req, sink)
+	}
+
 	if err := o.ensureManaged(ctx); err != nil {
 		return err
+	}
+	if req.AppToolSession != "" {
+		endpoint, token, err := req.AppTools.MCP(req.AppToolSession)
+		if err != nil {
+			return err
+		}
+		body := map[string]any{"config": map[string]any{"type": "remote", "url": endpoint, "headers": map[string]string{"Authorization": "Bearer " + token}, "oauth": false, "protocol": "legacy", "timeout": map[string]int{"execution": 86400000}}}
+		location := "?location[directory]=" + url.QueryEscape(o.Config.Workspace)
+		if err := o.call(ctx, "PUT", "/api/experimental/mcp/cuebo_app"+location, body, nil); err != nil {
+			return fmt.Errorf("connect App tools (OpenCode v2.6.4+ required): %w", err)
+		}
+		ready, stop := context.WithTimeout(ctx, 35*time.Second)
+		err = o.waitAppTools(ready, location)
+		stop()
+		if err != nil {
+			return err
+		}
 	}
 	var info map[string]any
 	if err := o.call(ctx, "GET", "/api/info", nil, &info); err != nil {
@@ -221,7 +267,11 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	body := map[string]any{"text": req.Text}
+	text := req.Text
+	if req.Instruction != "" {
+		text = "<cuebo_agent_context>\n" + req.Instruction + "\n</cuebo_agent_context>\n\n" + text
+	}
+	body := map[string]any{"text": text}
 	if len(req.Files) > 0 {
 		files := make([]map[string]string, 0, len(req.Files))
 		for _, file := range req.Files {
@@ -436,5 +486,43 @@ func (o *OpenCode) finalText(ctx context.Context, base, messageID string) (strin
 			return "", fmt.Errorf("OpenCode transcript did not contain the submitted message")
 		}
 		path = base + "/message?cursor=" + url.QueryEscape(*page.Cursor.Next)
+	}
+}
+
+func (o *OpenCode) waitAppTools(ctx context.Context, location string) error {
+	for {
+		var catalog struct {
+			Data []struct {
+				Name   string `json:"name"`
+				Status struct {
+					Status string `json:"status"`
+				} `json:"status"`
+			} `json:"data"`
+		}
+		if err := o.call(ctx, "GET", "/api/mcp"+location, nil, &catalog); err != nil {
+			return err
+		}
+		found := false
+		for _, s := range catalog.Data {
+			if s.Name != "cuebo_app" {
+				continue
+			}
+			found = true
+			switch s.Status.Status {
+			case "connected":
+				return nil
+			case "pending":
+			default:
+				return fmt.Errorf("OpenCode App MCP connection is %s", s.Status.Status)
+			}
+		}
+		if !found {
+			return fmt.Errorf("OpenCode App MCP catalog missing")
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("OpenCode App MCP connection timed out: %w", ctx.Err())
+		case <-time.After(150 * time.Millisecond):
+		}
 	}
 }

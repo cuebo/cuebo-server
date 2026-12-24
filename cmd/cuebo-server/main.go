@@ -14,6 +14,7 @@ import (
 
 	"github.com/cuebo/cuebo-server/internal/agents"
 	"github.com/cuebo/cuebo-server/internal/agents/store"
+	"github.com/cuebo/cuebo-server/internal/apptools"
 	"github.com/cuebo/cuebo-server/internal/config"
 	"github.com/cuebo/cuebo-server/internal/host"
 	"github.com/cuebo/cuebo-server/internal/service"
@@ -57,11 +58,15 @@ func run() error {
 	defer db.Close()
 	lifetime, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	module, err := agents.NewModule(lifetime, cfg.Agents, db)
+	tools, err := apptools.New(cfg.DataDir, "http://"+listener.Addr().String())
 	if err != nil {
 		return err
 	}
-	handler, err := host.New(cfg.DataDir, module)
+	module, err := agents.NewModule(lifetime, cfg.Agents, db, tools)
+	if err != nil {
+		return err
+	}
+	handler, err := host.New(cfg.DataDir, module, tools)
 	if err != nil {
 		return err
 	}

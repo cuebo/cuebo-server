@@ -112,6 +112,15 @@ func (o *OpenCode) ensureManaged(ctx context.Context) error {
 }
 
 func (o *OpenCode) Close() error {
+	o.toolMu.Lock()
+	o.toolClosed = true
+	children := o.toolInstances
+	o.toolInstances = nil
+	o.toolMu.Unlock()
+	for _, child := range children {
+		_ = child.Close()
+	}
+
 	o.managedMu.Lock()
 	defer o.managedMu.Unlock()
 	o.managedClosed = true
