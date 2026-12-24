@@ -40,7 +40,7 @@ Codex 由服务端按回合启动 app-server 并保存线程映射。OpenCode �
 ```sh
 ./cuebo-server service install --backend codex --workspace /absolute/project --port 7340
 ./cuebo-server service status
-# 添加 OpenCode，可复用同一服务和端口；配置更新需要等待当前任务完成。
+# 添加 OpenCode，可复用同一服务和端口；配置更新会正常重启服务。
 ./cuebo-server service install --backend opencode --workspace /absolute/project --port 7340
 ```
 
@@ -126,7 +126,7 @@ internal/agents/backend/  Codex app-server / OpenCode v2 原生适配
 internal/agents/store/    Agent 模块的 SQLite 存储
 ```
 
-基础接口是 `host.Module`：提供能力描述、路由和关闭方法。新增服务模块无需依赖 A2A，也无需修改 Agent 适配器。`GET /healthz` 用于存活检查；认证后的 `GET /v1/status` 返回版本及活动操作数，用于安装更新检查；经过认证的 `GET /v1/capabilities` 用于服务端模块发现，**不是 Agent 任务协议的必要步骤**。
+基础接口是 `host.Module`：提供能力描述、路由和关闭方法。新增服务模块无需依赖 A2A，也无需修改 Agent 适配器。`GET /healthz` 用于存活检查；认证后的 `GET /v1/status` 返回版本及活动操作数，用于运行诊断；经过认证的 `GET /v1/capabilities` 用于服务端模块发现，**不是 Agent 任务协议的必要步骤**。
 
 ## 验证
 
@@ -141,6 +141,6 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/cuebo-server
 
 ## App 内升级
 
-App 可读取 Agent Card 的服务版本，对已配置 SSH 桥接的 Cuebo Server 提示兼容更新。点击升级后，App 下载固定版本预编译包、校验 SHA256，更新用户服务并重新读取 Agent Card。既有 Host ID、Token、SQLite 历史、模型设置和原生权限配置会保留。服务器有活动任务时会拒绝更新，需等待任务结束；不会为升级强制中止工作。直接连接的第三方 A2A 服务由其自身部署方式管理。
+App 读取 Agent Card 的已安装版本，并独立查询官方仓库最新稳定版；检测不再绑定 App 发版。点击升级后，App 下载所提示版本的预编译包、校验 SHA256，更新用户服务并重新读取 Agent Card。既有 Host ID、Token、SQLite 历史、模型设置和原生权限配置会保留。活动操作数不再拦截配置、安装或重启；升级会正常关闭并重启服务，因此真正运行中的任务可能中断。仍校验安装身份及进程 PID，停止未确认时会明确报错。直接连接的第三方 A2A 服务由其自身部署方式管理。
 
 Codex user questions and MCP elicitation are described in [Codex input](docs/codex-input.md).

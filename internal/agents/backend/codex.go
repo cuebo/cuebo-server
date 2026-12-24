@@ -23,7 +23,7 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 	defer rpc.Close()
 	setup, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	if err = rpc.call(setup, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.4.1"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
+	if err = rpc.call(setup, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.4.2"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
 		return err
 	}
 	if err = rpc.notify("initialized", map[string]any{}); err != nil {

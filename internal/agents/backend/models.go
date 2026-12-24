@@ -27,7 +27,7 @@ func (c *Codex) Models(ctx context.Context) (ModelCatalog, error) {
 		return result, err
 	}
 	defer rpc.Close()
-	if err = rpc.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "cuebo_server", "version": "0.4.1"}, "capabilities": map[string]bool{"experimentalApi": true}}, nil); err != nil {
+	if err = rpc.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "cuebo_server", "version": "0.4.2"}, "capabilities": map[string]bool{"experimentalApi": true}}, nil); err != nil {
 		return result, err
 	}
 	if err = rpc.notify("initialized", map[string]any{}); err != nil {

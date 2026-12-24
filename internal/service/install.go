@@ -9,8 +9,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-
-	"github.com/cuebo/cuebo-server/internal/host"
 )
 
 // Install attempts a user-level login service; hosts without a user service manager
@@ -20,12 +18,7 @@ func Install(root string) (Status, error) {
 	if err != nil {
 		return status, err
 	}
-	if status.Running && status.Active > 0 {
-		if status.Version == host.Version {
-			return status, nil
-		}
-		return status, fmt.Errorf("server has active work; update was deferred")
-	}
+
 	state, err := readState(root)
 	if err != nil {
 		return status, err

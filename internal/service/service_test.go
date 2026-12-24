@@ -48,7 +48,7 @@ func TestConfigureCreatesPrivateManagedConfiguration(t *testing.T) {
 	}
 }
 
-func TestConfigureNeverChangesActiveServer(t *testing.T) {
+func TestConfigurePreservesProcessIdentityChecksWithActiveCount(t *testing.T) {
 	command := fakeCommand(t)
 	root := t.TempDir()
 	workspace := t.TempDir()
@@ -72,13 +72,19 @@ func TestConfigureNeverChangesActiveServer(t *testing.T) {
 	if err := writeJSON(path, cfg); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeJSON(filepath.Join(root, "service.json"), State{Binary: command, Mode: "detached"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(root); err == nil || !strings.Contains(err.Error(), "invalid server process") {
+		t.Fatalf("installer must reach process identity validation even when active count is nonzero: %v", err)
+	}
 	before, _ := os.ReadFile(path)
-	if err := Configure(root, "codex", t.TempDir(), port); err == nil {
-		t.Fatal("active configuration changed")
+	if err := Configure(root, "codex", t.TempDir(), port); err == nil || !strings.Contains(err.Error(), "invalid server process") {
+		t.Fatalf("expected process identity rejection, not an active-work guard: %v", err)
 	}
 	after, _ := os.ReadFile(path)
 	if string(before) != string(after) {
-		t.Fatal("configuration changed despite active work")
+		t.Fatal("configuration changed despite invalid server PID")
 	}
 }
 

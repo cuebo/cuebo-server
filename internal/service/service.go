@@ -199,9 +199,6 @@ func Configure(root, backend, workspace string, port int) error {
 	if status, e := Inspect(root); e != nil {
 		return e
 	} else if status.Running && changed {
-		if status.Active > 0 {
-			return fmt.Errorf("server has active work; configuration was not changed")
-		}
 		if err = stop(root, status); err != nil {
 			return err
 		}
@@ -267,9 +264,6 @@ func Inspect(root string) (Status, error) {
 }
 
 func stop(root string, status Status) error {
-	if status.Active > 0 {
-		return fmt.Errorf("server has active work; it was not restarted")
-	}
 	if status.PID <= 1 || status.PID == os.Getpid() {
 		return fmt.Errorf("invalid server process")
 	}
@@ -280,7 +274,7 @@ func stop(root string, status Status) error {
 	if err = p.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(25 * time.Second)
 	for time.Now().Before(deadline) {
 		s, e := Inspect(root)
 		if e == nil && !s.Running {
