@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cuebo/cuebo-server/internal/config"
+	"github.com/cuebo/cuebo-server/internal/host"
 )
 
 func fakeCommand(t *testing.T) string {
@@ -60,7 +61,7 @@ func TestConfigureNeverChangesActiveServer(t *testing.T) {
 			w.WriteHeader(401)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(Status{HostID: "host-id", Version: "0.2.0", PID: os.Getpid(), Active: 1})
+		_ = json.NewEncoder(w).Encode(Status{HostID: "host-id", Version: host.Version, PID: os.Getpid(), Active: 1})
 	}))
 	defer server.Close()
 	address := strings.TrimPrefix(server.URL, "http://")
@@ -89,7 +90,7 @@ func TestConnectionDoesNotExposeTokenByDefault(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(data, "token"), []byte("private-token"), 0600)
 	_ = os.WriteFile(filepath.Join(data, "host-id"), []byte("host-id"), 0600)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(Status{HostID: "host-id", Version: "0.2.0", PID: os.Getpid()})
+		_ = json.NewEncoder(w).Encode(Status{HostID: "host-id", Version: host.Version, PID: os.Getpid()})
 	}))
 	defer server.Close()
 	cfg := config.Config{Listen: strings.TrimPrefix(server.URL, "http://"), DataDir: data, Agents: []config.Agent{{ID: "codex", Backend: "codex", Command: command, Workspace: t.TempDir(), ApprovalPolicy: "on-request"}}}

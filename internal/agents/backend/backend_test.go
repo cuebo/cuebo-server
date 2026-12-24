@@ -120,9 +120,23 @@ func codexPeer() {
 		case "initialize":
 			send(map[string]any{"id": f.ID, "result": map[string]any{}})
 		case "initialized":
+		case "model/list":
+			send(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{map[string]any{"id": "fixture-id", "model": "fixture-model", "displayName": "Fixture Model", "isDefault": true}}}})
 		case "thread/start", "thread/resume":
 			send(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]string{"id": thread}}})
 		case "turn/start":
+			if expected := os.Getenv("CUEBO_EXPECT_MODEL"); expected != "" {
+				var params struct {
+					Model string `json:"model"`
+					Input []struct {
+						Type string `json:"type"`
+						Path string `json:"path"`
+					} `json:"input"`
+				}
+				if json.Unmarshal(f.Params, &params) != nil || params.Model != expected || len(params.Input) != 2 || params.Input[1].Type != "localImage" || params.Input[1].Path != os.Getenv("CUEBO_EXPECT_IMAGE") {
+					os.Exit(9)
+				}
+			}
 			send(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]string{"id": turn}}})
 			if strings.Contains(string(f.Params), "block") {
 				continue

@@ -3,16 +3,27 @@ package backend
 
 import "context"
 
+type File struct {
+	Name      string
+	MediaType string
+	Path      string
+}
+
 type Request struct {
 	SessionID string
+	Model     string
 	MessageID string
 	Text      string
+	Files     []File
+	OutputDir string
 }
 
 type Question struct {
 	Prompt string
 	// Approval questions accept approve, approve-session, or deny.
 	Approval bool
+	InputID  string
+	Schema   map[string]any
 }
 
 type Sink interface {

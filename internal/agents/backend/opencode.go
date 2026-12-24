@@ -99,6 +99,7 @@ type ocEvent struct {
 		Action    string          `json:"action"`
 		Resources []string        `json:"resources"`
 		Error     json.RawMessage `json:"error"`
+		Form      *ocForm         `json:"form"`
 	} `json:"data"`
 }
 type ocPacket struct {
@@ -155,15 +156,19 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 	if err := o.call(ctx, "GET", "/api/info", nil, &info); err != nil {
 		return fmt.Errorf("OpenCode v2 server is required: %w", err)
 	}
+	model := req.Model
+	if model == "" {
+		model = o.Config.Model
+	}
 	sessionID := req.SessionID
 	if sessionID == "" {
 		body := map[string]any{"location": map[string]string{"directory": o.Config.Workspace}, "title": "Cuebo remote agent"}
-		if o.Config.Model != "" {
-			provider, model, ok := strings.Cut(o.Config.Model, "/")
-			if !ok {
-				return fmt.Errorf("OpenCode model must be provider/model")
+		if model != "" {
+			ref, e := splitOpenCodeModel(model)
+			if e != nil {
+				return e
 			}
-			body["model"] = map[string]string{"providerID": provider, "id": model}
+			body["model"] = ref
 		}
 		var res struct {
 			Data struct {
@@ -182,6 +187,16 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 		}
 	}
 	base := "/api/session/" + url.PathEscape(sessionID)
+	if req.SessionID != "" && model != "" {
+		ref, e := splitOpenCodeModel(model)
+		if e != nil {
+			return e
+		}
+		if err := o.call(ctx, "POST", base+"/model", map[string]any{"model": ref}, nil); err != nil {
+			return err
+		}
+	}
+
 	streamCtx, stopStream := context.WithCancel(ctx)
 	defer stopStream()
 	resp, err := o.request(streamCtx, "GET", "/api/event", nil)
@@ -196,7 +211,15 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err = o.call(ctx, "POST", base+"/prompt", map[string]any{"text": req.Text}, &submitted); err != nil {
+	body := map[string]any{"text": req.Text}
+	if len(req.Files) > 0 {
+		files := make([]map[string]string, 0, len(req.Files))
+		for _, file := range req.Files {
+			files = append(files, map[string]string{"uri": (&url.URL{Scheme: "file", Path: file.Path}).String(), "name": file.Name})
+		}
+		body["files"] = files
+	}
+	if err = o.call(ctx, "POST", base+"/prompt", body, &submitted); err != nil {
 		return err
 	}
 	messageID := submitted.Data.ID
@@ -223,6 +246,24 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 				decision = "always"
 			}
 			_ = o.call(ctx, "POST", base+"/permission/"+url.PathEscape(ev.Data.ID)+"/reply", map[string]string{"decision": decision}, nil)
+		}()
+	}
+	interactionErrors := make(chan error, 1)
+	seenForms := map[string]bool{}
+	askForm := func(form ocForm) {
+		if form.ID == "" || form.SessionID != sessionID || seenForms[form.ID] {
+			return
+		}
+		seenForms[form.ID] = true
+		go func() {
+			asks.Lock()
+			defer asks.Unlock()
+			if err := o.answerForm(ctx, base, form, sink); err != nil && ctx.Err() == nil {
+				select {
+				case interactionErrors <- err:
+				default:
+				}
+			}
 		}()
 	}
 	finish := func(outcome string) error {
@@ -253,6 +294,8 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 				return context.Canceled
 			}
 			return fmt.Errorf("OpenCode did not confirm interrupting this execution")
+		case interactionErr := <-interactionErrors:
+			return interactionErr
 		case packet, ok := <-packets:
 			if !ok {
 				packets = nil
@@ -263,6 +306,10 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 				continue
 			} // keep querying native state; never resend
 			ev := packet.event
+			if ev.Type == "form.created" && ev.Data.Form != nil {
+				askForm(*ev.Data.Form)
+				continue
+			}
 			if ev.Data.SessionID != sessionID {
 				continue
 			}
@@ -303,6 +350,14 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 			}
 			if state.Data.Time.Idle >= started && state.Data.Time.Idle >= state.Data.Time.Busy && state.Data.Outcome != "" {
 				return finish(state.Data.Outcome)
+			}
+			var forms struct {
+				Data []ocForm `json:"data"`
+			}
+			if o.call(ctx, "GET", base+"/form", nil, &forms) == nil {
+				for _, form := range forms.Data {
+					askForm(form)
+				}
 			}
 			// Pending permissions are durable even if their transient SSE event was missed.
 			var pending struct {

@@ -35,8 +35,12 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 		method = "thread/resume"
 		params["threadId"] = req.SessionID
 	}
-	if c.Config.Model != "" {
-		params["model"] = c.Config.Model
+	model := req.Model
+	if model == "" {
+		model = c.Config.Model
+	}
+	if model != "" {
+		params["model"] = model
 	}
 	var thread struct {
 		Thread struct {
@@ -58,7 +62,18 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
-	if err = rpc.call(setup, "turn/start", map[string]any{"threadId": threadID, "input": []any{map[string]any{"type": "text", "text": req.Text}}}, &turn); err != nil {
+	input := []any{map[string]any{"type": "text", "text": req.Text}}
+	for _, file := range req.Files {
+		switch file.MediaType {
+		case "image/png", "image/jpeg", "image/webp", "image/gif":
+			input = append(input, map[string]any{"type": "localImage", "path": file.Path})
+		}
+	}
+	turnParams := map[string]any{"threadId": threadID, "input": input}
+	if model != "" {
+		turnParams["model"] = model
+	}
+	if err = rpc.call(setup, "turn/start", turnParams, &turn); err != nil {
 		return err
 	}
 	if turn.Turn.ID == "" {

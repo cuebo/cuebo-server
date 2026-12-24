@@ -16,7 +16,7 @@ import (
 	"strings"
 )
 
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 type Route struct {
 	Pattern string
@@ -140,7 +140,7 @@ func New(dir string, modules ...Module) (http.Handler, error) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
 		mux.ServeHTTP(w, r)
 	}), nil
 }

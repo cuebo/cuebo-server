@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -18,14 +17,15 @@ import (
 )
 
 type Service struct {
-	id       string
-	backend  backend.Backend
-	store    *store.Store
-	ctx      context.Context
-	mu       sync.Mutex
-	runs     map[a2a.TaskID]*run
-	watchers map[a2a.TaskID]map[chan struct{}]struct{}
-	closed   bool
+	id        string
+	workspace string
+	backend   backend.Backend
+	store     *store.Store
+	ctx       context.Context
+	mu        sync.Mutex
+	runs      map[a2a.TaskID]*run
+	watchers  map[a2a.TaskID]map[chan struct{}]struct{}
+	closed    bool
 }
 
 type run struct {
@@ -44,24 +44,6 @@ func New(ctx context.Context, id string, b backend.Backend, db *store.Store) (*S
 		return nil, err
 	}
 	return &Service{id: id, backend: b, store: db, ctx: ctx, runs: map[a2a.TaskID]*run{}, watchers: map[a2a.TaskID]map[chan struct{}]struct{}{}}, nil
-}
-
-func messageText(m *a2a.Message) (string, error) {
-	if m == nil || m.Role != a2a.MessageRoleUser || m.ID == "" {
-		return "", fmt.Errorf("a user message with an ID is required: %w", a2a.ErrInvalidParams)
-	}
-	var parts []string
-	for _, p := range m.Parts {
-		if p == nil || p.Text() == "" {
-			return "", a2a.ErrUnsupportedContentType
-		}
-		parts = append(parts, p.Text())
-	}
-	s := strings.Join(parts, "\n")
-	if strings.TrimSpace(s) == "" {
-		return "", fmt.Errorf("empty message: %w", a2a.ErrInvalidParams)
-	}
-	return s, nil
 }
 
 // Submit durably accepts input; request cancellation only detaches its observer.
@@ -91,7 +73,11 @@ func (s *Service) Submit(req *a2a.SendMessageRequest) (*a2a.Task, error) {
 			}
 		}
 	}
-	text, err := messageText(req.Message)
+	text, files, err := messageInput(req.Message)
+	if err != nil {
+		return nil, err
+	}
+	model, err := messageModel(req.Message)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +94,9 @@ func (s *Service) Submit(req *a2a.SendMessageRequest) (*a2a.Task, error) {
 		return old, err
 	}
 	if req.Message.TaskID != "" {
+		if len(files) > 0 {
+			return nil, fmt.Errorf("attachments cannot answer a pending approval: %w", a2a.ErrUnsupportedContentType)
+		}
 		r := s.runs[req.Message.TaskID]
 		if r == nil || r.question == nil || r.canceling || r.task.Status.State != a2a.TaskStateInputRequired {
 			return nil, fmt.Errorf("task is not awaiting input: %w", a2a.ErrInvalidParams)
@@ -117,6 +106,17 @@ func (s *Service) Submit(req *a2a.SendMessageRequest) (*a2a.Task, error) {
 		}
 		if r.question.Approval && text != "approve" && text != "approve-session" && text != "deny" {
 			return nil, fmt.Errorf("reply approve, approve-session, or deny: %w", a2a.ErrInvalidParams)
+		}
+		if r.question.Schema != nil {
+			var answer map[string]any
+			if json.Unmarshal([]byte(text), &answer) != nil || answer == nil {
+				return nil, fmt.Errorf("reply with a JSON object: %w", a2a.ErrInvalidParams)
+			}
+			for _, part := range req.Message.Parts {
+				if meta, ok := part.Metadata[structuredInputURI].(map[string]any); ok && meta["id"] != nil && meta["id"] != r.question.InputID {
+					return nil, fmt.Errorf("reply is for a different form: %w", a2a.ErrInvalidParams)
+				}
+			}
 		}
 		t := clone(r.task)
 		t.History = append(t.History, req.Message)
@@ -154,7 +154,7 @@ func (s *Service) Submit(req *a2a.SendMessageRequest) (*a2a.Task, error) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	r := &run{id: t.ID, contextID: t.ContextID, task: t, cancel: cancel, done: make(chan struct{}), answer: make(chan string, 1)}
 	s.runs[t.ID] = r
-	go s.execute(ctx, r, backend.Request{SessionID: session, MessageID: req.Message.ID, Text: text})
+	go s.execute(ctx, r, backend.Request{SessionID: session, MessageID: req.Message.ID, Text: text, Model: model}, files)
 	return clone(t), nil
 }
 
@@ -189,7 +189,7 @@ func (s *Service) mutate(r *run, f func(*a2a.Task) a2a.Event) error {
 	return nil
 }
 
-func (s *Service) execute(ctx context.Context, r *run, req backend.Request) {
+func (s *Service) execute(ctx context.Context, r *run, req backend.Request, files []inputFile) {
 	defer func() {
 		r.cancel()
 		s.mu.Lock()
@@ -199,9 +199,15 @@ func (s *Service) execute(ctx context.Context, r *run, req backend.Request) {
 		s.mu.Unlock()
 	}()
 	sink := &sink{s, r}
-	err := sink.Status("Running")
+	err := s.prepareFiles(r.id, &req, files)
+	if err == nil {
+		err = sink.Status("Running")
+	}
 	if err == nil {
 		err = s.backend.Run(ctx, req, sink)
+	}
+	if err == nil {
+		err = s.collectFiles(r, req.OutputDir)
 	}
 	state := a2a.TaskStateCompleted
 	var msg *a2a.Message
@@ -282,7 +288,14 @@ func (w *sink) Ask(ctx context.Context, q backend.Question) (string, error) {
 	if q.Approval {
 		prompt += "\nReply approve, approve-session, or deny."
 	}
-	ev := a2a.NewStatusUpdateEvent(t, a2a.TaskStateInputRequired, a2a.NewMessageForTask(a2a.MessageRoleAgent, t, a2a.NewTextPart(prompt)))
+	parts := []*a2a.Part{a2a.NewTextPart(prompt)}
+	if q.Schema != nil {
+		part := a2a.NewDataPart(q.Schema)
+		part.MediaType = "application/json"
+		part.Metadata = map[string]any{structuredInputURI: map[string]any{"type": "input_schema", "id": q.InputID}}
+		parts = append(parts, part)
+	}
+	ev := a2a.NewStatusUpdateEvent(t, a2a.TaskStateInputRequired, a2a.NewMessageForTask(a2a.MessageRoleAgent, t, parts...))
 	t.Status = ev.Status
 	if err := w.s.store.Save(w.s.id, t, ev); err != nil {
 		w.s.mu.Unlock()
