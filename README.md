@@ -142,3 +142,5 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/cuebo-server
 ## App 内升级
 
 App 可读取 Agent Card 的服务版本，对已配置 SSH 桥接的 Cuebo Server 提示兼容更新。点击升级后，App 下载固定版本预编译包、校验 SHA256，更新用户服务并重新读取 Agent Card。既有 Host ID、Token、SQLite 历史、模型设置和原生权限配置会保留。服务器有活动任务时会拒绝更新，需等待任务结束；不会为升级强制中止工作。直接连接的第三方 A2A 服务由其自身部署方式管理。
+
+Codex user questions and MCP elicitation are described in [Codex input](docs/codex-input.md).

@@ -21,9 +21,10 @@ type Request struct {
 type Question struct {
 	Prompt string
 	// Approval questions accept approve, approve-session, or deny.
-	Approval bool
-	InputID  string
-	Schema   map[string]any
+	Approval         bool
+	AuthorizationURL string
+	InputID          string
+	Schema           map[string]any
 }
 
 type Sink interface {

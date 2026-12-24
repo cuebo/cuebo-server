@@ -23,7 +23,7 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 	defer rpc.Close()
 	setup, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	if err = rpc.call(setup, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.4.0"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
+	if err = rpc.call(setup, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.4.1"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
 		return err
 	}
 	if err = rpc.notify("initialized", map[string]any{}); err != nil {
@@ -82,6 +82,7 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 	var askMu sync.Mutex
 	askCtx, stopQuestions := context.WithCancel(ctx)
 	defer stopQuestions()
+	questionErrors := make(chan error, 1)
 	progress := &codexProgress{}
 	ctxDone := ctx.Done()
 	var cancelDeadline <-chan time.Time
@@ -102,6 +103,8 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 				defer cancel()
 				_ = rpc.call(x, "turn/interrupt", map[string]any{"threadId": threadID, "turnId": turn.Turn.ID}, nil)
 			}()
+		case questionErr := <-questionErrors:
+			return fmt.Errorf("Codex input request failed: %w", questionErr)
 		case <-cancelDeadline:
 			return fmt.Errorf("Codex cancellation outcome is unconfirmed")
 		case f, ok := <-rpc.frames:
@@ -134,7 +137,19 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 				continue
 			}
 			if len(f.ID) > 0 {
-				go func(f rpcFrame) { askMu.Lock(); defer askMu.Unlock(); _ = c.answer(askCtx, rpc, f, sink) }(f)
+				go func(f rpcFrame) {
+					askMu.Lock()
+					defer askMu.Unlock()
+					if askCtx.Err() != nil {
+						return
+					}
+					if err := c.answer(askCtx, rpc, f, sink); err != nil && askCtx.Err() == nil {
+						select {
+						case questionErrors <- err:
+						default:
+						}
+					}
+				}(f)
 				continue
 			}
 			if handled, progressErr := progress.handle(f.Method, f.Params, sink); handled || progressErr != nil {
@@ -193,32 +208,10 @@ func (c *Codex) answer(ctx context.Context, rpc *rpcClient, f rpcFrame, sink Sin
 			decision = "acceptForSession"
 		}
 		return rpc.reply(f.ID, map[string]any{"decision": decision})
-	case "item/tool/requestUserInput":
-		var p struct {
-			Questions []struct {
-				ID       string `json:"id"`
-				Question string `json:"question"`
-				Options  []struct {
-					Label string `json:"label"`
-				} `json:"options"`
-			} `json:"questions"`
-		}
-		if err := json.Unmarshal(f.Params, &p); err != nil {
-			return err
-		}
-		answers := map[string]any{}
-		for _, q := range p.Questions {
-			prompt := q.Question
-			for _, o := range q.Options {
-				prompt += "\n- " + o.Label
-			}
-			a, err := sink.Ask(ctx, Question{Prompt: prompt})
-			if err != nil {
-				return rpc.reply(f.ID, map[string]any{"answers": answers})
-			}
-			answers[q.ID] = map[string]any{"answers": []string{a}}
-		}
-		return rpc.reply(f.ID, map[string]any{"answers": answers})
+	case "item/tool/requestUserInput", "tool/requestUserInput":
+		return c.answerUserInput(ctx, rpc, f, sink)
+	case "mcpServer/elicitation/request":
+		return c.answerElicitation(ctx, rpc, f, sink)
 	default:
 		return rpc.reject(f.ID)
 	}

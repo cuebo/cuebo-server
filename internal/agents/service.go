@@ -290,6 +290,9 @@ func (w *sink) Ask(ctx context.Context, q backend.Question) (string, error) {
 		prompt += "\nReply approve, approve-session, or deny."
 	}
 	parts := []*a2a.Part{a2a.NewTextPart(prompt)}
+	if q.AuthorizationURL != "" {
+		parts = append(parts, a2a.NewDataPart(map[string]any{"authorization_url": q.AuthorizationURL}))
+	}
 	if q.Schema != nil {
 		part := a2a.NewDataPart(q.Schema)
 		part.MediaType = "application/json"
