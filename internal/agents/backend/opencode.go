@@ -75,7 +75,7 @@ func (o *OpenCode) request(ctx context.Context, method, path string, body any) (
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
-		return nil, fmt.Errorf("OpenCode %s %s returned HTTP %d", method, path, resp.StatusCode)
+		return nil, &ocHTTPError{method: method, path: path, status: resp.StatusCode}
 	}
 	return resp, nil
 }
@@ -525,4 +525,13 @@ func (o *OpenCode) waitAppTools(ctx context.Context, location string) error {
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
+}
+
+type ocHTTPError struct {
+	method, path string
+	status       int
+}
+
+func (e *ocHTTPError) Error() string {
+	return fmt.Sprintf("OpenCode %s %s returned HTTP %d", e.method, e.path, e.status)
 }

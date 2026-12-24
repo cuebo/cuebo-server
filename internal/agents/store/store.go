@@ -34,6 +34,8 @@ func Open(dir string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+CREATE TABLE IF NOT EXISTS client_contexts (agent TEXT NOT NULL, scope TEXT NOT NULL, generation INTEGER NOT NULL, context_id TEXT NOT NULL, resetting INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(agent,scope));
+CREATE TABLE IF NOT EXISTS retired_contexts (agent TEXT NOT NULL, context_id TEXT NOT NULL, PRIMARY KEY(agent,context_id));
 CREATE TABLE IF NOT EXISTS tasks (agent TEXT NOT NULL, id TEXT PRIMARY KEY, context_id TEXT NOT NULL, body BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (agent TEXT NOT NULL, id TEXT NOT NULL, hash TEXT NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY(agent,id));
 CREATE TABLE IF NOT EXISTS sessions (agent TEXT NOT NULL, context_id TEXT NOT NULL, native_id TEXT NOT NULL, PRIMARY KEY(agent,context_id));

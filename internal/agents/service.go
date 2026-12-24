@@ -25,6 +25,7 @@ type Service struct {
 	store     *store.Store
 	ctx       context.Context
 	mu        sync.Mutex
+	contextMu sync.Mutex
 	runs      map[a2a.TaskID]*run
 	watchers  map[a2a.TaskID]map[chan struct{}]struct{}
 	closed    bool
@@ -91,6 +92,9 @@ func (s *Service) Submit(req *a2a.SendMessageRequest) (*a2a.Task, error) {
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, fmt.Errorf("service is shutting down: %w", a2a.ErrServerError)
+	}
+	if err := s.validateContext(req.Message); err != nil {
+		return nil, err
 	}
 	old, err := s.store.Duplicate(s.id, req.Message.ID, hash)
 	if err != nil || old != nil {

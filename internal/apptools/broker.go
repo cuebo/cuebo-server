@@ -455,3 +455,36 @@ func (b *Broker) mcp(w http.ResponseWriter, r *http.Request) {
 	}
 	reply(w, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
 }
+
+// DeleteOwner revokes scoped MCP credentials as part of conversation deletion.
+func (b *Broker) DeleteOwner(owner string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, s := range b.sessions {
+		if s.Owner == owner {
+			if err := os.Remove(filepath.Join(b.dir, id+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			for _, call := range s.Calls {
+				if !call.Done {
+					call.Done = true
+					call.Result = map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "conversation deleted"}}}
+				}
+			}
+			delete(b.sessions, id)
+		}
+	}
+	return nil
+}
+
+func (b *Broker) OwnerSessions(owner string) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var ids []string
+	for id, s := range b.sessions {
+		if s.Owner == owner {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
