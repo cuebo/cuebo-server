@@ -92,7 +92,7 @@ func (c *Codex) sessionClient(ctx context.Context) (*rpcClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = rpc.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "cuebo_server", "version": "0.7.0"}, "capabilities": map[string]bool{"experimentalApi": true}}, nil); err == nil {
+	if err = rpc.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "cuebo_server", "version": "0.7.1"}, "capabilities": map[string]bool{"experimentalApi": true}}, nil); err == nil {
 		err = rpc.notify("initialized", map[string]any{})
 	}
 	if err != nil {
