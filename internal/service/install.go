@@ -37,6 +37,11 @@ func Install(root string) (Status, error) {
 	if err = writeJSON(filepath.Join(root, "service.json"), state); err != nil {
 		return status, err
 	}
+	if managedService(state.Mode) {
+		// launchd/systemd already launches the server when the job is loaded.
+		// Wait for that instance instead of racing it with a detached copy.
+		return waitRunning(root, serviceReadyTimeout)
+	}
 	return Start(root)
 }
 

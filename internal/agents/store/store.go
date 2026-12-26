@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS retired_contexts (agent TEXT NOT NULL, context_id TEX
 CREATE TABLE IF NOT EXISTS tasks (agent TEXT NOT NULL, id TEXT PRIMARY KEY, context_id TEXT NOT NULL, body BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (agent TEXT NOT NULL, id TEXT NOT NULL, hash TEXT NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY(agent,id));
 CREATE TABLE IF NOT EXISTS sessions (agent TEXT NOT NULL, context_id TEXT NOT NULL, native_id TEXT NOT NULL, PRIMARY KEY(agent,context_id));
+CREATE INDEX IF NOT EXISTS native_sessions ON sessions(agent,native_id);
+CREATE TABLE IF NOT EXISTS context_usage(agent TEXT NOT NULL, context_id TEXT NOT NULL, tokens INTEGER NOT NULL, window_size INTEGER NOT NULL, PRIMARY KEY(agent,context_id));
 CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, body BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS task_agent ON tasks(agent);
 CREATE TABLE IF NOT EXISTS progress_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, body BLOB NOT NULL);
@@ -219,4 +221,24 @@ func (s *Store) Progress(taskID a2a.TaskID, after int64, limit int) ([]ProgressR
 		result = result[:limit]
 	}
 	return result, more, nil
+}
+
+func (s *Store) ContextForSession(agent, id string) (string, error) {
+	var contextID string
+	err := s.db.QueryRow("SELECT context_id FROM sessions WHERE agent=? AND native_id=?", agent, id).Scan(&contextID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return contextID, err
+}
+
+func (s *Store) SaveUsage(agent, id string, tokens, window int64) error {
+	_, err := s.db.Exec("INSERT OR REPLACE INTO context_usage(agent,context_id,tokens,window_size) VALUES(?,?,?,?)", agent, id, tokens, window)
+	return err
+}
+
+func (s *Store) Usage(agent, id string) (int64, int64) {
+	var tokens, window int64
+	_ = s.db.QueryRow("SELECT tokens,window_size FROM context_usage WHERE agent=? AND context_id=?", agent, id).Scan(&tokens, &window)
+	return tokens, window
 }

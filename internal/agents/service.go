@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/cuebo/cuebo-server/internal/agents/backend"
@@ -153,6 +154,15 @@ func (s *Service) Submit(req *a2a.SendMessageRequest) (*a2a.Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	var forkFrom, revision string
+	if raw, ok := req.Message.Metadata[sessionsURI]; ok && session == "" {
+		meta, _ := raw.(map[string]any)
+		forkFrom, _ = meta["forkFrom"].(string)
+		revision, _ = meta["revision"].(string)
+		if !backend.ValidSessionID(forkFrom) || len(revision) != 64 {
+			return nil, a2a.ErrInvalidParams
+		}
+	}
 	var appSession, appInstruction string
 	if meta, ok := req.Message.Metadata[apptools.Extension].(map[string]any); ok {
 		appSession, _ = meta["sessionId"].(string)
@@ -172,7 +182,7 @@ func (s *Service) Submit(req *a2a.SendMessageRequest) (*a2a.Task, error) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	r := &run{id: t.ID, contextID: t.ContextID, task: t, cancel: cancel, done: make(chan struct{}), answer: make(chan string, 1)}
 	s.runs[t.ID] = r
-	go s.execute(ctx, r, backend.Request{SessionID: session, MessageID: req.Message.ID, Text: text, Model: model, AppTools: s.appTools, AppToolSession: appSession, Instruction: appInstruction}, files)
+	go s.execute(ctx, r, backend.Request{SessionID: session, ForkFrom: forkFrom, Revision: revision, MessageID: req.Message.ID, Text: text, Model: model, AppTools: s.appTools, AppToolSession: appSession, Instruction: appInstruction}, files)
 	return clone(t), nil
 }
 
@@ -222,7 +232,21 @@ func (s *Service) execute(ctx context.Context, r *run, req backend.Request, file
 		err = sink.Status("Running")
 	}
 	if err == nil {
-		err = s.backend.Run(ctx, req, sink)
+		if req.ForkFrom != "" {
+			if provider, ok := s.backend.(backend.SessionProvider); ok {
+				check, cancel := context.WithTimeout(ctx, 45*time.Second)
+				transcript, e := provider.Transcript(check, req.ForkFrom)
+				cancel()
+				if e != nil || transcript.Revision != req.Revision {
+					err = errors.New("远程原会话已变化或无法读取，请重新同步后再继续")
+				}
+			} else {
+				err = errors.New("remote session import unavailable")
+			}
+		}
+		if err == nil {
+			err = s.backend.Run(ctx, req, sink)
+		}
 	}
 	if err == nil {
 		err = s.collectFiles(r, req.OutputDir)

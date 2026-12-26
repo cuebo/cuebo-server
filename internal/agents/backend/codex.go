@@ -31,6 +31,11 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 	}
 	params := map[string]any{"cwd": c.Config.Workspace, "approvalPolicy": c.Config.ApprovalPolicy, "sandbox": "workspace-write"}
 	method := "thread/start"
+	if req.ForkFrom != "" {
+		method = "thread/fork"
+		params["threadId"] = req.ForkFrom
+		params["excludeTurns"] = true
+	}
 	if req.SessionID != "" {
 		method = "thread/resume"
 		params["threadId"] = req.SessionID
@@ -63,7 +68,7 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 	if err = rpc.call(setup, method, params, &thread); err != nil {
 		return err
 	}
-	if thread.Thread.ID == "" {
+	if thread.Thread.ID == "" || thread.Thread.ID == req.ForkFrom {
 		return fmt.Errorf("Codex returned no thread ID")
 	}
 	threadID := thread.Thread.ID
@@ -172,6 +177,18 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 				continue
 			}
 			switch f.Method {
+			case "thread/tokenUsage/updated":
+				if meter, ok := sink.(interface{ ContextUsage(int64, int64) }); ok {
+					var event struct {
+						TokenUsage struct {
+							Last               struct{ TotalTokens int64 }
+							ModelContextWindow int64
+						}
+					}
+					if json.Unmarshal(f.Params, &event) == nil {
+						meter.ContextUsage(event.TokenUsage.Last.TotalTokens, event.TokenUsage.ModelContextWindow)
+					}
+				}
 			case "item/agentMessage/delta":
 				if err = sink.Text(p.Delta); err != nil {
 					return err

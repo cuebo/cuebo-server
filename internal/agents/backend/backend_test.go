@@ -122,6 +122,20 @@ func codexPeer() {
 		case "initialized":
 		case "model/list":
 			send(map[string]any{"id": f.ID, "result": map[string]any{"data": []any{map[string]any{"id": "fixture-id", "model": "fixture-model", "displayName": "Fixture Model", "isDefault": true}}}})
+		case "thread/list":
+			send(map[string]any{"id": f.ID, "result": json.RawMessage(`{"data":[{"id":"existing","preview":"Remote title","updatedAt":10}],"nextCursor":"second"}`)})
+		case "thread/read":
+			send(map[string]any{"id": f.ID, "result": json.RawMessage(`{"thread":{"id":"existing","name":"Remote title","updatedAt":10}}`)})
+		case "thread/turns/list":
+			send(map[string]any{"id": f.ID, "result": json.RawMessage(`{"data":[{"startedAt":9,"items":[{"type":"userMessage","content":[{"type":"text","text":"hello"}]},{"type":"reasoning","text":"hidden"},{"type":"agentMessage","text":"**answer**"}]}]}`)})
+		case "account/rateLimits/read":
+			send(map[string]any{"id": f.ID, "result": json.RawMessage(`{"rateLimits":{"primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":55}}}`)})
+		case "thread/fork":
+			if !strings.Contains(string(f.Params), "existing") {
+				os.Exit(5)
+			}
+			thread = "copy"
+			send(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]string{"id": thread}}})
 		case "thread/start", "thread/resume":
 			send(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]string{"id": thread}}})
 		case "turn/start":
@@ -138,6 +152,9 @@ func codexPeer() {
 				}
 			}
 			send(map[string]any{"id": f.ID, "result": map[string]any{"turn": map[string]string{"id": turn}}})
+			if thread == "copy" {
+				send(map[string]any{"method": "thread/tokenUsage/updated", "params": json.RawMessage(`{"threadId":"copy","tokenUsage":{"last":{"totalTokens":123},"modelContextWindow":1000}}`)})
+			}
 			if strings.Contains(string(f.Params), "block") {
 				continue
 			}

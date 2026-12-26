@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cuebo/cuebo-server/internal/config"
 	"github.com/cuebo/cuebo-server/internal/host"
@@ -131,5 +133,81 @@ func TestConfigureUpgradePreservesNativeSettings(t *testing.T) {
 	}
 	if saved.Agents[0].Model != "chosen-native-model" || saved.Agents[0].ApprovalPolicy != "untrusted" {
 		t.Fatalf("upgrade changed native settings: %+v", saved.Agents[0])
+	}
+}
+
+func TestInstallWaitsForManagedServiceInsteadOfSpawningDetachedCopy(t *testing.T) {
+	fake := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fake, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "bootstrapped")
+	logPath := filepath.Join(t.TempDir(), "launchctl.log")
+	script := fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\nif [ \"$1\" = \"bootstrap\" ]; then touch %q; fi\nexit 0\n", logPath, marker)
+	if err := os.WriteFile(filepath.Join(fake, "launchctl"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	root := t.TempDir()
+	workspace := t.TempDir()
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	_ = probe.Close()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", fake+":"+os.Getenv("PATH"))
+	if err = Configure(root, "codex", workspace, port); err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(root, "data")
+	_ = os.MkdirAll(data, 0700)
+	_ = os.WriteFile(filepath.Join(data, "token"), []byte("private-token"), 0600)
+	_ = os.WriteFile(filepath.Join(data, "host-id"), []byte("host-id"), 0600)
+
+	// Simulate the service manager bringing its own instance up shortly after bootstrap.
+	var srv *http.Server
+	go func() {
+		for {
+			if _, statErr := os.Stat(marker); statErr == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(300 * time.Millisecond)
+		ln, listenErr := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
+		if listenErr != nil {
+			return
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(Status{HostID: "host-id", Version: host.Version, PID: 424242, Running: true, Mode: "launchd"})
+		})
+		srv = &http.Server{Handler: mux}
+		_ = srv.Serve(ln)
+	}()
+	oldTimeout := serviceReadyTimeout
+	serviceReadyTimeout = 3 * time.Second
+	t.Cleanup(func() {
+		serviceReadyTimeout = oldTimeout
+		if srv != nil {
+			_ = srv.Close()
+		}
+	})
+
+	status, err := Install(root)
+	if err != nil {
+		t.Fatalf("install failed: %v", err)
+	}
+	if !status.Running || status.Mode != "launchd" || status.Version != host.Version {
+		t.Fatalf("unexpected status: %+v", status)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "service.log")); !os.IsNotExist(statErr) {
+		t.Fatal("installer spawned a detached copy while launchd was launching the server")
+	}
+	called, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(called), "bootstrap") {
+		t.Fatalf("launchctl was not asked to bootstrap: %s", called)
 	}
 }

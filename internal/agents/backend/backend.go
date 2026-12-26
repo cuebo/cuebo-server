@@ -13,6 +13,8 @@ type File struct {
 }
 
 type Request struct {
+	ForkFrom       string
+	Revision       string
 	Instruction    string
 	AppTools       *apptools.Broker
 	AppToolSession string

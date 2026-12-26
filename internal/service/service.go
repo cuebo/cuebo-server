@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -290,17 +291,29 @@ func Start(root string) (Status, error) {
 	if err != nil {
 		return status, err
 	}
-	if status.Running {
-		if status.Version == host.Version {
-			return status, nil
+	if status.Running && status.Version == host.Version {
+		return status, nil
+	}
+	state, stateErr := readState(root)
+	if stateErr == nil && managedService(state.Mode) {
+		if status.Running {
+			if err = restartManagedService(state.Mode); err != nil {
+				return status, err
+			}
+			return waitRunning(root, serviceReadyTimeout+10*time.Second)
 		}
+		if err = startManagedService(state.Mode); err != nil {
+			return status, err
+		}
+		return waitRunning(root, serviceReadyTimeout)
+	}
+	if status.Running {
 		if err = stop(root, status); err != nil {
 			return status, err
 		}
 	}
-	state, err := readState(root)
-	if err != nil {
-		return status, err
+	if stateErr != nil {
+		return status, stateErr
 	}
 	log, err := os.OpenFile(filepath.Join(root, "service.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
@@ -332,6 +345,71 @@ func Start(root string) (Status, error) {
 		time.Sleep(150 * time.Millisecond)
 	}
 	return status, fmt.Errorf("server did not become ready; inspect the private service.log")
+}
+
+func managedService(mode string) bool {
+	return mode == "launchd" || mode == "systemd-user"
+}
+
+var serviceReadyTimeout = 15 * time.Second
+
+func waitRunning(root string, timeout time.Duration) (Status, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		status, err := Inspect(root)
+		if err == nil && status.Running {
+			return status, nil
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return status, err
+			}
+			return status, fmt.Errorf("server did not become ready under the service manager; inspect the private service.log")
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func startManagedService(mode string) error {
+	switch mode {
+	case "launchd":
+		domain := "gui/" + strconv.Itoa(os.Getuid())
+		if err := exec.Command("launchctl", "kickstart", domain+"/org.cuebo.server").Run(); err == nil {
+			return nil
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		path := filepath.Join(home, "Library", "LaunchAgents", "org.cuebo.server.plist")
+		if err := exec.Command("launchctl", "bootstrap", domain, path).Run(); err != nil {
+			return fmt.Errorf("launchd did not start the service: %w", err)
+		}
+		return nil
+	case "systemd-user":
+		if err := exec.Command("systemctl", "--user", "start", "cuebo-server.service").Run(); err != nil {
+			return fmt.Errorf("systemd did not start the service: %w", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("unsupported service mode %q", mode)
+}
+
+func restartManagedService(mode string) error {
+	switch mode {
+	case "launchd":
+		domain := "gui/" + strconv.Itoa(os.Getuid())
+		if err := exec.Command("launchctl", "kickstart", "-k", domain+"/org.cuebo.server").Run(); err != nil {
+			return fmt.Errorf("launchd did not restart the service: %w", err)
+		}
+		return nil
+	case "systemd-user":
+		if err := exec.Command("systemctl", "--user", "restart", "cuebo-server.service").Run(); err != nil {
+			return fmt.Errorf("systemd did not restart the service: %w", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("unsupported service mode %q", mode)
 }
 
 func Connect(root, backend string, credentials bool) (Connection, error) {

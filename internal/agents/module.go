@@ -51,6 +51,7 @@ func (m *Module) add(id, backendName string, s *Service) {
 	prefix := "/agents/" + id
 	m.routes = append(m.routes, host.Route{Pattern: "POST " + prefix + "/contexts/sync", Handler: contextHandler(s)})
 	m.routes = append(m.routes, host.Route{Pattern: "GET " + prefix + "/tasks/{task}/events", Handler: progressHandler(s)})
+	m.routes = append(m.routes, host.Route{Pattern: "POST " + prefix + "/sessions", Handler: sessionsHandler(s)})
 	cardPath := prefix + a2asrv.WellKnownAgentCardPath
 	m.cards = append(m.cards, cardPath)
 	m.routes = append(m.routes, host.Route{Pattern: "GET " + prefix + "/models", Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,6 +84,7 @@ func (m *Module) add(id, backendName string, s *Service) {
 				Capabilities:        a2a.AgentCapabilities{Streaming: true, Extensions: []a2a.AgentExtension{{URI: contextExtension, Description: "Durable conversation reset and query consistency", Params: map[string]any{"syncUrl": origin + prefix + "/contexts/sync"}}, {URI: structuredInputURI, Description: "Native agent questions as JSON Schema input"}, {URI: progressURI, Description: "Durable native progress and replay", Params: map[string]any{"eventsBase": origin + prefix + "/tasks"}}, {URI: modelSelectionURI, Description: "Select a native model for each message", Params: map[string]any{"modelsUrl": origin + prefix + "/models"}}}}, DefaultInputModes: []string{"*/*"}, DefaultOutputModes: []string{"*/*"},
 				SecuritySchemes: a2a.NamedSecuritySchemes{"bearer": a2a.HTTPAuthSecurityScheme{Scheme: "bearer"}}, SecurityRequirements: a2a.SecurityRequirementsOptions{{"bearer": {}}},
 				Skills: []a2a.AgentSkill{{ID: "coding", Name: "Coding", Description: "Run coding tasks in the configured server workspace", Tags: []string{"coding", backendName}}}}
+			card.Capabilities.Extensions = append(card.Capabilities.Extensions, a2a.AgentExtension{URI: sessionsURI, Description: "Manual native session import and resource usage", Params: map[string]any{"url": origin + prefix + "/sessions"}})
 			if s.appTools != nil {
 				card.Capabilities.Extensions = append(card.Capabilities.Extensions, a2a.AgentExtension{URI: apptools.Extension, Description: "Scoped App tools over the shared host bridge"})
 			}

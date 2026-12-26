@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-version=${1:-v0.6.0}
+version=${1:-v0.7.0}
 case "$version" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo 'Expected vX.Y.Z' >&2; exit 1;; esac
 out="dist/$version"
 mkdir -p "$out"

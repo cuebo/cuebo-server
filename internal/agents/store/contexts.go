@@ -44,6 +44,7 @@ func (s *Store) PurgeContext(agent, contextID string) error {
 		`DELETE FROM progress_events WHERE task_id IN (SELECT id FROM tasks WHERE agent=? AND context_id=?)`,
 		`DELETE FROM messages WHERE agent=? AND task_id IN (SELECT id FROM tasks WHERE agent=? AND context_id=?)`,
 		`DELETE FROM tasks WHERE agent=? AND context_id=?`,
+		`DELETE FROM context_usage WHERE agent=? AND context_id=?`,
 		`DELETE FROM sessions WHERE agent=? AND context_id=?`,
 	} {
 		args := []any{agent, contextID}

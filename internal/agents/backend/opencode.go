@@ -217,6 +217,22 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 		model = o.Config.Model
 	}
 	sessionID := req.SessionID
+	if sessionID == "" && req.ForkFrom != "" {
+		if !ValidSessionID(req.ForkFrom) {
+			return fmt.Errorf("invalid OpenCode session")
+		}
+		var fork struct{ Data struct{ ID string } }
+		if err := o.call(ctx, "POST", "/api/session/"+req.ForkFrom+"/fork", map[string]any{}, &fork); err != nil {
+			return err
+		}
+		if !ValidSessionID(fork.Data.ID) || fork.Data.ID == req.ForkFrom {
+			return fmt.Errorf("invalid OpenCode fork")
+		}
+		sessionID = fork.Data.ID
+		if err := sink.Session(sessionID); err != nil {
+			return err
+		}
+	}
 	if sessionID == "" {
 		body := map[string]any{"location": map[string]string{"directory": o.Config.Workspace}, "title": "Cuebo remote agent"}
 		if model != "" {
@@ -243,7 +259,7 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 		}
 	}
 	base := "/api/session/" + url.PathEscape(sessionID)
-	if req.SessionID != "" && model != "" {
+	if (req.SessionID != "" || req.ForkFrom != "") && model != "" {
 		ref, e := splitOpenCodeModel(model)
 		if e != nil {
 			return e

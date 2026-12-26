@@ -9,6 +9,7 @@ Cuebo 的模块化 Go 服务端。首个模块将 **Codex 和 OpenCode** 暴露�
 - 官方 `a2a-go/v2` SDK 实现 JSON-RPC 和 HTTP+JSON（REST）两种标准绑定。
 - Agent Card、发送消息、流式输出、任务查询与列表、取消、任务重新订阅。
 - 同一 `contextId` 复用原生会话；同一会话串行执行，不同会话允许并发。
+- [手动导入电脑会话与查询用量](docs/sessions.md)，支持 Codex 与 OpenCode。服务端凭据可读取同一系统用户的跨项目会话历史，请仅分享给可信设备。
 - SQLite 保存任务快照、消息去重记录、事件和原生会话映射。
 - HTTP / SSE 断开只停止观察，Agent 在服务端继续运行。
 - 原生思考与工具/命令事件持久化，支持按游标完整补拉，便于 App 退出后恢复过程记录。详见 [事件日志扩展](docs/progress.md)。
