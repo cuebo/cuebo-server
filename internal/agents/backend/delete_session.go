@@ -13,7 +13,7 @@ func (c *Codex) DeleteSession(ctx context.Context, id string) error {
 		return err
 	}
 	defer rpc.Close()
-	if err = rpc.call(ctx, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.6.0"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
+	if err = rpc.call(ctx, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.7.2"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
 		return err
 	}
 	if err = rpc.notify("initialized", map[string]any{}); err != nil {
