@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -51,6 +52,30 @@ func TestConfigureCreatesPrivateManagedConfiguration(t *testing.T) {
 	}
 }
 
+func TestServiceBindSurvivesReconfigure(t *testing.T) {
+	fakeCommand(t)
+	root, workspace := t.TempDir(), t.TempDir()
+	args := []string{"configure", "--root", root, "--backend", "codex", "--workspace", workspace, "--port", "7340"}
+	check := func(want string, flags ...string) {
+		t.Helper()
+		if err := Run(append(args, flags...), io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(filepath.Join(root, "config.json"))
+		if err != nil || cfg.Listen != want {
+			t.Fatalf("listen = %q, want %q, err = %v", cfg.Listen, want, err)
+		}
+	}
+	check("127.0.0.1:7340")
+	check("0.0.0.0:7340", "--bind", "0.0.0.0")
+	check("0.0.0.0:7340")
+	if err := Configure(root, "codex", workspace, 7341); err == nil {
+		t.Fatal("accepted a conflicting port")
+	}
+	check("[::]:7340", "--bind", "::")
+	check("127.0.0.1:7340", "--bind", "127.0.0.1")
+}
+
 func TestConfigurePreservesProcessIdentityChecksWithActiveCount(t *testing.T) {
 	command := fakeCommand(t)
 	root := t.TempDir()
@@ -82,6 +107,9 @@ func TestConfigurePreservesProcessIdentityChecksWithActiveCount(t *testing.T) {
 		t.Fatalf("installer must reach process identity validation even when active count is nonzero: %v", err)
 	}
 	before, _ := os.ReadFile(path)
+	if err := configure(root, "codex", workspace, port, "0.0.0.0"); err == nil || !strings.Contains(err.Error(), "invalid server process") {
+		t.Fatalf("a bind-only change must stop the previous listener: %v", err)
+	}
 	if err := Configure(root, "codex", t.TempDir(), port); err == nil || !strings.Contains(err.Error(), "invalid server process") {
 		t.Fatalf("expected process identity rejection, not an active-work guard: %v", err)
 	}
@@ -114,6 +142,15 @@ func TestConnectionDoesNotExposeTokenByDefault(t *testing.T) {
 	c, err = Connect(root, "codex", true)
 	if err != nil || c.Token != "private-token" {
 		t.Fatal("private setup could not read token", err)
+	}
+	_, port, _ := net.SplitHostPort(cfg.Listen)
+	cfg.Listen = net.JoinHostPort("0.0.0.0", port)
+	if err := writeJSON(filepath.Join(root, "config.json"), cfg); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Connect(root, "codex", false)
+	if err != nil || !c.Running || c.CardURL != server.URL+"/agents/codex/.well-known/agent-card.json" || c.Token != "" {
+		t.Fatalf("wildcard connection must advertise a local URL without credentials: %q, %v", c.CardURL, err)
 	}
 }
 

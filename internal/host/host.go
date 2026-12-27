@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -40,16 +41,19 @@ type ActivityProvider interface{ ActiveOperations() int }
 // Origin uses the actual HTTP authority so SSH local-port forwarding preserves
 // Agent Card origins. Forwarded headers are deliberately not trusted.
 func Origin(r *http.Request) (string, error) {
-	host := r.Host
-	h, _, err := net.SplitHostPort(host)
-	if err != nil {
-		return "", fmt.Errorf("Host must include a port")
+	authority := r.Host
+	// HTTP clients may omit port 80. Preserve the original authority in the card.
+	if !strings.Contains(authority, ":") || strings.HasSuffix(authority, "]") {
+		authority += ":80"
 	}
-	ip := net.ParseIP(h)
-	if h != "localhost" && (ip == nil || !ip.IsLoopback()) {
-		return "", fmt.Errorf("Host must be a loopback authority")
+	h, port, err := net.SplitHostPort(authority)
+	if err != nil || net.JoinHostPort(h, port) != authority || (h != "localhost" && net.ParseIP(h) == nil) {
+		return "", fmt.Errorf("Host must be an IP address or localhost")
 	}
-	return "http://" + host, nil
+	if p, err := strconv.ParseUint(port, 10, 16); err != nil || p == 0 {
+		return "", fmt.Errorf("invalid Host port")
+	}
+	return "http://" + r.Host, nil
 }
 
 func identity(dir, name string) (string, error) {

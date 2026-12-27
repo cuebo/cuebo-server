@@ -13,6 +13,22 @@ import (
 
 type exampleModule struct{}
 
+func TestOriginUsesClientIPAuthority(t *testing.T) {
+	for _, authority := range []string{"192.168.1.7:7340", "localhost:17340", "[fd00::7]:17340", "192.168.1.7", "[::1]"} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Host = authority
+		r.Header.Set("X-Forwarded-Host", "untrusted.example")
+		if got, err := Origin(r); err != nil || got != "http://"+authority {
+			t.Errorf("origin for %q = %q, %v", authority, got, err)
+		}
+	}
+	for _, invalid := range []string{"", "name@127.0.0.1:7340", "127.0.0.1:80/path", "127.0.0.1:0", "[::1]:65536", "[localhost]:80", "127.0.0.1:"} {
+		if _, err := Origin(&http.Request{Host: invalid}); err == nil {
+			t.Errorf("accepted invalid Host %q", invalid)
+		}
+	}
+}
+
 func (exampleModule) Capability() Capability {
 	return Capability{ID: "example", Version: "1", Endpoints: []string{"/v1/example"}}
 }

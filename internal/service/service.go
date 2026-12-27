@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -58,7 +59,11 @@ func Run(args []string, out io.Writer) error {
 	f.StringVar(&root, "root", root, "per-user installation directory")
 	backend := f.String("backend", "codex", "codex or opencode")
 	workspace := f.String("workspace", "", "absolute workspace directory")
-	port := f.Int("port", 7340, "loopback server port")
+	port := f.Int("port", 7340, "server port")
+	var bind string
+	if args[0] == "configure" || args[0] == "install" {
+		f.StringVar(&bind, "bind", "", "listen IP (defaults to existing setting or 127.0.0.1)")
+	}
 	credentials := f.Bool("credentials", false, "include the connection token (private connection setup only)")
 	if err = f.Parse(args[1:]); err != nil {
 		return err
@@ -77,10 +82,10 @@ func Run(args []string, out io.Writer) error {
 	var result any
 	switch args[0] {
 	case "configure":
-		err = Configure(root, *backend, *workspace, *port)
+		err = configure(root, *backend, *workspace, *port, bind)
 		result = map[string]any{"configured": err == nil, "backend": *backend}
 	case "install":
-		if err = Configure(root, *backend, *workspace, *port); err != nil {
+		if err = configure(root, *backend, *workspace, *port, bind); err != nil {
 			return err
 		}
 		var status Status
@@ -142,6 +147,14 @@ func backendCommand(name string) (string, error) {
 }
 
 func Configure(root, backend, workspace string, port int) error {
+	return configure(root, backend, workspace, port, "")
+}
+
+func configure(root, backend, workspace string, port int, bind string) error {
+	ip := net.ParseIP(bind)
+	if bind != "" && ip == nil {
+		return fmt.Errorf("bind must be an IP address")
+	}
 	if backend != "codex" && backend != "opencode" {
 		return fmt.Errorf("backend must be codex or opencode")
 	}
@@ -168,18 +181,23 @@ func Configure(root, backend, workspace string, port int) error {
 		return err
 	}
 	path := filepath.Join(root, "config.json")
-	cfg := config.Config{Listen: fmt.Sprintf("127.0.0.1:%d", port), DataDir: filepath.Join(root, "data")}
+	portString := strconv.Itoa(port)
+	cfg := config.Config{Listen: net.JoinHostPort("127.0.0.1", portString), DataDir: filepath.Join(root, "data")}
 	if existing, e := config.Load(path); e == nil {
 		cfg = existing
-		if cfg.Listen != fmt.Sprintf("127.0.0.1:%d", port) {
+		if _, existingPort, _ := net.SplitHostPort(cfg.Listen); existingPort != portString {
 			return fmt.Errorf("existing server uses a different port")
 		}
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
+	previousListen := cfg.Listen
+	if ip != nil {
+		cfg.Listen = net.JoinHostPort(ip.String(), portString)
+	}
 	next := config.Agent{ID: backend, Backend: backend, Workspace: workspace, Command: command, ApprovalPolicy: "on-request"}
 	found := false
-	changed := false
+	changed := cfg.Listen != previousListen
 	for i, a := range cfg.Agents {
 		if a.ID == backend {
 			found = true
@@ -189,7 +207,7 @@ func Configure(root, backend, workspace string, port int) error {
 			next = a
 			next.Workspace = workspace
 			next.Command = command
-			changed = !reflect.DeepEqual(a, next)
+			changed = changed || !reflect.DeepEqual(a, next)
 			cfg.Agents[i] = next
 		}
 	}
@@ -242,9 +260,20 @@ func Inspect(root string) (Status, error) {
 	if err != nil {
 		return status, err
 	}
-	req, _ := http.NewRequest("GET", "http://"+cfg.Listen+"/v1/status", nil)
+	address := config.LocalAddress(cfg.Listen)
+	req, err := http.NewRequest("GET", "http://"+address+"/v1/status", nil)
+	if err != nil {
+		return status, err
+	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
-	client := &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	// Status probes carry the host token. Dial the local interface directly,
+	// never through an environment proxy or to a non-local bind address.
+	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(req.URL.Hostname())}}
+	client := &http.Client{
+		Transport:     &http.Transport{DialContext: dialer.DialContext, DisableKeepAlives: true},
+		Timeout:       2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return status, nil
@@ -423,7 +452,7 @@ func Connect(root, backend string, credentials bool) (Connection, error) {
 	}
 	for _, a := range cfg.Agents {
 		if a.ID == backend {
-			c := Connection{Status: status, CardURL: "http://" + cfg.Listen + "/agents/" + a.ID + "/.well-known/agent-card.json", Backend: a.Backend, Workspace: a.Workspace}
+			c := Connection{Status: status, CardURL: "http://" + config.LocalAddress(cfg.Listen) + "/agents/" + a.ID + "/.well-known/agent-card.json", Backend: a.Backend, Workspace: a.Workspace}
 			if credentials {
 				b, e := os.ReadFile(filepath.Join(cfg.DataDir, "token"))
 				if e != nil {

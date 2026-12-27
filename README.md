@@ -94,6 +94,20 @@ Agent Card 可公开发现，任务 API 需要 `Authorization: Bearer <.state/to
 
 客户端默认输出标准 A2A 流式事件。还提供 `-action send|get|list|subscribe|cancel`、`-task`、`-context` 和 `-binding HTTP+JSON`，便于验证；观察超时不会发起任务取消。
 
+## 局域网直连
+
+新安装默认监听 `127.0.0.1:7340`。要监听所有 IPv4 网卡，可在配置文件中设置 `"listen": "0.0.0.0:7340"` 并重启，或在安装用户服务时指定监听 IP。
+
+```sh
+./cuebo-server service install --backend codex --workspace /absolute/project --bind 0.0.0.0 --port 7340
+```
+
+`service configure` 和 `service install` 都支持 `--bind`。省略时沿用已有地址，包括通过 App 升级时。使用 `--bind 127.0.0.1` 可恢复仅本机监听。也可绑定某个网卡的 IP，或用 `--bind ::` 监听所有 IPv6 网卡。
+
+客户端请填写服务器实际 IP，例如 `http://192.168.1.8:7340/agents/codex/.well-known/agent-card.json`。Agent Card 按请求的 IP 与端口生成接口地址。监听所有网卡时，`service connection` 和本机 MCP 回调仍使用回环地址。
+
+服务使用明文 HTTP。健康检查和 Agent Card 可匿名读取，执行任务仍需 Bearer Token。请限制可访问端口的来源，在不受信任的网络中使用 SSH 隧道。
+
 ## 通过 SSH 使用
 
 ```sh

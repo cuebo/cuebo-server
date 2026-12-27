@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -42,10 +43,11 @@ func Load(path string) (Config, error) {
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:7340"
 	}
-	host, _, err := net.SplitHostPort(c.Listen)
-	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
-		return c, fmt.Errorf("listen must be a loopback IP and port")
+	addr, err := netip.ParseAddrPort(c.Listen)
+	if err != nil || addr.Addr().Zone() != "" {
+		return c, fmt.Errorf("listen must be an IP address and port")
 	}
+	c.Listen = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()).String()
 	if c.DataDir == "" {
 		c.DataDir = ".state"
 	}
@@ -91,4 +93,18 @@ func Load(path string) (Config, error) {
 		return c, fmt.Errorf("configure at least one agent")
 	}
 	return c, nil
+}
+
+// LocalAddress turns a wildcard bind into a dialable address for same-host
+// clients (service management, SSH forwarding and native MCP callbacks).
+func LocalAddress(listen string) string {
+	host, port, _ := net.SplitHostPort(listen)
+	switch host {
+	case "0.0.0.0":
+		return net.JoinHostPort("127.0.0.1", port)
+	case "::":
+		return net.JoinHostPort("::1", port)
+	default:
+		return listen
+	}
 }

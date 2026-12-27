@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,7 +42,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp", cfg.Listen)
+	// Respect the configured address family even for wildcard listeners.
+	network := "tcp4"
+	if strings.HasPrefix(cfg.Listen, "[") {
+		network = "tcp6"
+	}
+	listener, err := net.Listen(network, cfg.Listen)
 	if err != nil {
 		return err
 	}
@@ -58,7 +64,7 @@ func run() error {
 	defer db.Close()
 	lifetime, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	tools, err := apptools.New(cfg.DataDir, "http://"+listener.Addr().String())
+	tools, err := apptools.New(cfg.DataDir, "http://"+config.LocalAddress(listener.Addr().String()))
 	if err != nil {
 		return err
 	}
