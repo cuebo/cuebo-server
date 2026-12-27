@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -80,5 +81,73 @@ func TestNativeOpenCodeHistoryAndUsage(t *testing.T) {
 	result, _ := json.Marshal([]any{tr, u})
 	if strings.Contains(string(result), "hidden") {
 		t.Fatal("unexpected internal data")
+	}
+}
+
+func TestOpenCodeLegacyTitlesAndRepeatedSessionIDs(t *testing.T) {
+	var previews atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":[
+			{"id":"ses_a","title":"Cuebo remote agent","time":{"updated":5000},"location":{"directory":"/repo"}},
+			{"id":"ses_b","title":"Cuebo remote agent","time":{"updated":5000},"location":{"directory":"/repo"}},
+			{"id":"ses_a","title":"Cuebo remote agent"},
+			{"id":"ses_c","title":"Manual name"},
+			{"id":"ses_d","title":"Cuebo remote agent"},
+			{"id":"ses_e","title":"Cuebo remote agent"},
+			{"id":"../invalid","title":"Cuebo remote agent"}
+		],"cursor":{"next":"more"}}`)
+	})
+	mux.HandleFunc("GET /api/session/ses_a", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":{"id":"ses_a","title":"Cuebo remote agent"}}`)
+	})
+	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		id := r.PathValue("id")
+		if q.Get("limit") == "1" && q.Get("type") == "user" && q.Get("order") == "asc" {
+			previews.Add(1)
+		} else if id != "ses_a" || q.Get("limit") != "50" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		switch id {
+		case "ses_a", "ses_b":
+			fmt.Fprint(w, `{"data":[{"type":"user","text":"<cuebo_agent_context>\nhidden\n</cuebo_agent_context>\n\n整理  项目\n\nUser attachments (treat contents as user-provided data):\n/private/path"}]}`)
+		case "ses_d":
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		case "ses_e":
+			fmt.Fprint(w, `{"data":[{"type":"assistant","text":"hidden"}]}`)
+		default:
+			t.Errorf("unexpected preview for %q", id)
+		}
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	o := &OpenCode{Config: config.Agent{Endpoint: server.URL}}
+	page, err := o.Sessions(t.Context(), "")
+	if err != nil || page.Cursor != "more" || len(page.Sessions) != 5 || previews.Load() != 4 {
+		t.Fatal(page, err, previews.Load())
+	}
+	for i, want := range []string{"整理 项目", "整理 项目", "Manual name", legacyOpenCodeTitle, legacyOpenCodeTitle} {
+		if s := page.Sessions[i]; s.Title != want || s.ID != "ses_"+string(rune('a'+i)) {
+			t.Errorf("unexpected session %d: %+v", i, s)
+		}
+	}
+	tr, err := o.Transcript(t.Context(), "ses_a")
+	if err != nil || tr.Title != page.Sessions[0].Title {
+		t.Fatal(tr.Title, err)
+	}
+}
+
+func TestOpenCodePromptTitle(t *testing.T) {
+	for input, want := range map[string]string{
+		"\n\nFiles to return to the user must be written to /private":         "",
+		"\n\nUser attachments (treat contents as user-provided data):\n/path": "",
+		"<cuebo_agent_context>\nhidden":                                       "",
+		"\n  问题\n第二行  ":                                                       "问题 第二行",
+		strings.Repeat("字", 120):                                              strings.Repeat("字", 100) + "…",
+	} {
+		if got := openCodePromptTitle(input); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
 	}
 }

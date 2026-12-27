@@ -236,7 +236,13 @@ func TestOpenCodeRecoversFromEventDisconnectWithoutResending(t *testing.T) {
 	var message string
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/info", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"data":{}}`) })
-	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"data":{"id":"ses_fixture"}}`) })
+	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Title string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Title != "hello" {
+			t.Errorf("unexpected session title %q: %v", in.Title, err)
+		}
+		fmt.Fprint(w, `{"data":{"id":"ses_fixture"}}`)
+	})
 	mux.HandleFunc("GET /api/event", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"type\":\"server.connected\"}\n\n")
@@ -263,7 +269,7 @@ func TestOpenCodeRecoversFromEventDisconnectWithoutResending(t *testing.T) {
 	s := &captureSink{}
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	if err := b.Run(ctx, Request{MessageID: "unique-message", Text: "hello"}, s); err != nil {
+	if err := b.Run(ctx, Request{MessageID: "unique-message", Text: "hello\n\nFiles to return to the user must be written to hidden", Instruction: "private"}, s); err != nil {
 		t.Fatal(err)
 	}
 	if prompts != 1 || s.text != "durable answer" || s.session != "ses_fixture" {

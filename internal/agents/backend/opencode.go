@@ -234,7 +234,12 @@ func (o *OpenCode) Run(ctx context.Context, req Request, sink Sink) error {
 		}
 	}
 	if sessionID == "" {
-		body := map[string]any{"location": map[string]string{"directory": o.Config.Workspace}, "title": "Cuebo remote agent"}
+		body := map[string]any{"location": map[string]string{"directory": o.Config.Workspace}}
+		if name := openCodePromptTitle(req.Text); name != "" {
+			body["title"] = name
+		} else if len(req.Files) > 0 {
+			body["title"] = "[Attachment]"
+		}
 		if model != "" {
 			ref, e := splitOpenCodeModel(model)
 			if e != nil {

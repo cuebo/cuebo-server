@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -257,6 +258,57 @@ type ocSummary struct {
 	Location  struct{ Directory string }
 }
 
+const legacyOpenCodeTitle = "Cuebo remote agent"
+
+// Show only the user's question. The native prompt may include both the App
+// instructions (OpenCode.Run) and the attachment staging paths (prepareFiles).
+func openCodePromptTitle(text string) string {
+	if strings.HasPrefix(strings.TrimSpace(text), "<cuebo_agent_context>") {
+		_, query, ok := strings.Cut(text, "\n</cuebo_agent_context>\n\n")
+		if !ok {
+			return ""
+		}
+		text = query
+	}
+	text, _, _ = strings.Cut(text, "\n\nUser attachments (treat contents as user-provided data):\n")
+	text, _, _ = strings.Cut(text, "\n\nFiles to return to the user must be written to ")
+	return title(text)
+}
+
+// Older Cuebo builds assigned the same name to every OpenCode session.
+// Look up just the first user message, without rewriting the native history.
+func (o *OpenCode) resolveLegacyTitles(ctx context.Context, sessions []SessionSummary) {
+	var pending []*SessionSummary
+	for i := range sessions {
+		if sessions[i].Title == legacyOpenCodeTitle {
+			pending = append(pending, &sessions[i])
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	const workers = 4
+	for start := range min(workers, len(pending)) {
+		wg.Go(func() {
+			for i := start; i < len(pending) && ctx.Err() == nil; i += workers {
+				s := pending[i]
+				var page struct{ Data []struct{ Type, Text string } }
+				path := "/api/session/" + s.ID + "/message?type=user&order=asc&limit=1"
+				if err := o.call(ctx, "GET", path, nil, &page); err != nil || len(page.Data) == 0 || page.Data[0].Type != "user" {
+					continue
+				}
+				if name := openCodePromptTitle(page.Data[0].Text); name != "" {
+					s.Title = name
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func (t ocSummary) summary() SessionSummary {
 	return SessionSummary{ID: t.ID, Title: title(t.Title), Updated: t.Time.Updated, Directory: t.Location.Directory}
 }
@@ -276,11 +328,14 @@ func (o *OpenCode) Sessions(ctx context.Context, cursor string) (SessionPage, er
 	if err := o.call(ctx, "GET", path, nil, &page); err != nil {
 		return out, err
 	}
+	seen := make(map[string]bool, len(page.Data))
 	for _, s := range page.Data {
-		if ValidSessionID(s.ID) {
+		if ValidSessionID(s.ID) && !seen[s.ID] {
+			seen[s.ID] = true
 			out.Sessions = append(out.Sessions, s.summary())
 		}
 	}
+	o.resolveLegacyTitles(ctx, out.Sessions)
 	out.Cursor = page.Cursor.Next
 	return out, nil
 }
@@ -301,6 +356,7 @@ func (o *OpenCode) Transcript(ctx context.Context, id string) (Transcript, error
 		return t, errors.New("unexpected OpenCode session")
 	}
 	t.SessionSummary = info.Data.summary()
+	needsTitle := t.Title == legacyOpenCodeTitle
 	path := base + "/message?order=asc&limit=50"
 	for pages := 0; pages < 1000; pages++ {
 		var page struct {
@@ -324,6 +380,12 @@ func (o *OpenCode) Transcript(ctx context.Context, id string) (Transcript, error
 			}
 			var text []string
 			if m.Type == "user" {
+				if needsTitle {
+					needsTitle = false
+					if name := openCodePromptTitle(m.Text); name != "" {
+						t.Title = name
+					}
+				}
 				if m.Text != "" {
 					text = append(text, m.Text)
 				}

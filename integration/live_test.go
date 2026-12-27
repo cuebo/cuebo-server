@@ -3,6 +3,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -31,7 +32,12 @@ func (a auth) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
-func client(t *testing.T, agent string, binding a2a.TransportProtocol) *a2aclient.Client {
+type liveAgent struct {
+	base string
+	hc   *http.Client
+}
+
+func agentEndpoint(t *testing.T, agent string) liveAgent {
 	t.Helper()
 	origin := os.Getenv("CUEBO_LIVE_URL")
 	if origin == "" {
@@ -46,7 +52,12 @@ func client(t *testing.T, agent string, binding a2a.TransportProtocol) *a2aclien
 		t.Fatal(err)
 	}
 	hc := &http.Client{Transport: auth{strings.TrimSpace(string(token)), u}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	card, err := agentcard.NewResolver(hc).Resolve(t.Context(), origin+"/agents/"+agent+"/.well-known/agent-card.json")
+	return liveAgent{strings.TrimRight(origin, "/") + "/agents/" + agent, hc}
+}
+
+func (a liveAgent) client(t *testing.T, binding a2a.TransportProtocol) *a2aclient.Client {
+	t.Helper()
+	card, err := agentcard.NewResolver(a.hc).Resolve(t.Context(), a.base+"/.well-known/agent-card.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,12 +67,54 @@ func client(t *testing.T, agent string, binding a2a.TransportProtocol) *a2aclien
 			break
 		}
 	}
-	c, err := a2aclient.NewFromCard(t.Context(), card, a2aclient.WithJSONRPCTransport(hc), a2aclient.WithRESTTransport(hc))
+	c, err := a2aclient.NewFromCard(t.Context(), card, a2aclient.WithJSONRPCTransport(a.hc), a2aclient.WithRESTTransport(a.hc))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return c
 }
+
+func (a liveAgent) newContext(t *testing.T) string {
+	t.Helper()
+	// Only retire this test's locally generated ID, even if SendMessage fails
+	// after acceptance or the server replies with a different context.
+	id := a2a.NewContextID()
+	scope := "cuebo-integration:" + id
+	t.Cleanup(func() {
+		// t.Context() is canceled before cleanup starts.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		body := fmt.Sprintf(`{"scope":%q,"contextId":%q,"generation":1,"reset":true}`, scope, id)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base+"/contexts/sync", strings.NewReader(body))
+		if err != nil {
+			t.Errorf("create context cleanup request: %v", err)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := a.hc.Do(req)
+		if err != nil {
+			t.Errorf("clean up test context %s: %v", id, err)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("clean up test context %s: %s", id, resp.Status)
+			return
+		}
+		var out struct {
+			Scope, ContextID string
+			Generation       int64
+			Resetting        bool
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Errorf("decode context cleanup response: %v", err)
+		} else if out.Scope != scope || out.Generation != 1 || out.Resetting || out.ContextID == "" || out.ContextID == id {
+			t.Errorf("server did not confirm reset of test context %s", id)
+		}
+	})
+	return id
+}
+
 func text(t *a2a.Task) string {
 	var parts []string
 	for _, a := range t.Artifacts {
@@ -100,23 +153,29 @@ func TestLiveContextAndDisconnect(t *testing.T) {
 		binding a2a.TransportProtocol
 	}{{"codex", a2a.TransportProtocolJSONRPC}, {"opencode", a2a.TransportProtocolHTTPJSON}} {
 		t.Run(row.agent, func(t *testing.T) {
-			c := client(t, row.agent, row.binding)
+			agent := agentEndpoint(t, row.agent)
+			c := agent.client(t, row.binding)
+			id := agent.newContext(t)
 			msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Remember the marker BLUE_PINE_42 for this conversation. Reply exactly CONTEXT_READY. Do not use any tools."))
+			msg.ContextID = id
 			res, err := c.SendMessage(t.Context(), &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
+			c.Destroy()
 			if err != nil {
 				t.Fatal(err)
 			}
 			task := res.(*a2a.Task)
-			c.Destroy()
 			// A fresh client observes the accepted task after the original client is gone.
-			c = client(t, row.agent, row.binding)
+			c = agent.client(t, row.binding)
 			defer c.Destroy()
 			task = wait(t, c, task.ID)
 			if !strings.Contains(text(task), "CONTEXT_READY") {
 				t.Fatalf("bad initial result: %q", text(task))
 			}
+			if task.ContextID != id {
+				t.Fatal("server changed the test context ID")
+			}
 			msg = a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("What marker did I ask you to remember? Reply with only the marker. Do not use any tools."))
-			msg.ContextID = task.ContextID
+			msg.ContextID = id
 			res, err = c.SendMessage(t.Context(), &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
 			if err != nil {
 				t.Fatal(err)
@@ -136,14 +195,20 @@ func TestLiveCancel(t *testing.T) {
 	}
 	for _, agent := range []string{"codex", "opencode"} {
 		t.Run(agent, func(t *testing.T) {
-			c := client(t, agent, a2a.TransportProtocolJSONRPC)
+			endpoint := agentEndpoint(t, agent)
+			c := endpoint.client(t, a2a.TransportProtocolJSONRPC)
 			defer c.Destroy()
 			msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Use your shell tool to run sleep 30, then reply FINISHED. Do not run any other commands."))
+			msg.ContextID = endpoint.newContext(t)
 			res, err := c.SendMessage(t.Context(), &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			id := res.(*a2a.Task).ID
+			submitted := res.(*a2a.Task)
+			if submitted.ContextID != msg.ContextID {
+				t.Fatal("server changed the test context ID")
+			}
+			id := submitted.ID
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
 			for {
