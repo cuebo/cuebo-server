@@ -33,7 +33,9 @@ OpenCode v2 的 `form.created` 及待答表单查询已桥接为 `input-required
 - Codex：安装支持 `codex app-server` 的 CLI，并在服务端配置有效的登录和模型。
 - OpenCode：安装并配置 v2 CLI；验证版本为 2.6.4。旧版 v1 API 不在本版支持范围内。
 
-Codex 由服务端按回合启动 app-server 并保存线程映射。OpenCode 的 `endpoint` 留空时，由服务端自动启动并管理 `opencode serve`，随机生成内部密码；也可连接已有的原生 API 服务。不会安装或升级原生 CLI，也不会修改其全局配置。启用 App 工具时，OpenCode 使用独立的受管实例隔离每个会话的 MCP 工具目录，即使常规请求配置了外部 endpoint；因此宿主仍需安装 v2.6.4 或更高版本的 CLI。
+Codex 为每个会话复用常驻 app-server；模型、历史和用量查询复用独立的控制进程。不同会话的事件、审批与取消分别处理。空闲进程在 5 分钟后回收，进程池优先回收空闲实例，保留活跃任务；原生进程退出后，下次请求重新启动并恢复已保存的线程，不自动重放结果不明的回合。
+
+OpenCode 的 `endpoint` 留空时，由服务端自动启动并管理 `opencode serve`，随机生成内部密码；也可连接已有的原生 API 服务。不会安装或升级原生 CLI，也不会修改其全局配置。启用 App 工具时，OpenCode 使用独立的受管实例隔离每个会话的 MCP 工具目录，即使常规请求配置了外部 endpoint；因此宿主仍需安装 v2.6.4 或更高版本的 CLI。
 
 ## 安装预编译版本
 

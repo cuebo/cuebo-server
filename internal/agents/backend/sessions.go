@@ -88,20 +88,6 @@ func (t *Transcript) finish() {
 	h := sha256.Sum256(b)
 	t.Revision = hex.EncodeToString(h[:])
 }
-func (c *Codex) sessionClient(ctx context.Context) (*rpcClient, error) {
-	rpc, err := startRPC(c.Config.Command, c.Config.Workspace, "app-server")
-	if err != nil {
-		return nil, err
-	}
-	if err = rpc.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "cuebo_server", "version": "0.7.2"}, "capabilities": map[string]bool{"experimentalApi": true}}, nil); err == nil {
-		err = rpc.notify("initialized", map[string]any{})
-	}
-	if err != nil {
-		rpc.Close()
-		return nil, err
-	}
-	return rpc, nil
-}
 
 type codexSummary struct {
 	ID, Name, Preview, Cwd string
@@ -117,11 +103,11 @@ func (t codexSummary) summary() SessionSummary {
 }
 func (c *Codex) Sessions(ctx context.Context, cursor string) (SessionPage, error) {
 	out := SessionPage{Sessions: []SessionSummary{}}
-	rpc, err := c.sessionClient(ctx)
+	rpc, release, err := c.sessionClient(ctx)
 	if err != nil {
 		return out, err
 	}
-	defer rpc.Close()
+	defer release()
 	params := map[string]any{"limit": 25, "sortKey": "updated_at", "modelProviders": []string{}, "sourceKinds": []string{"cli", "vscode", "exec", "appServer"}}
 	if cursor != "" {
 		params["cursor"] = cursor
@@ -152,11 +138,11 @@ type codexTurn struct {
 
 func (c *Codex) Transcript(ctx context.Context, id string) (Transcript, error) {
 	t := Transcript{Messages: []HistoryMessage{}}
-	rpc, err := c.sessionClient(ctx)
+	rpc, release, err := c.sessionClient(ctx)
 	if err != nil {
 		return t, err
 	}
-	defer rpc.Close()
+	defer release()
 	var info struct{ Thread codexSummary }
 	if err = rpc.call(ctx, "thread/read", map[string]any{"threadId": id}, &info); err != nil {
 		return t, err
@@ -221,11 +207,11 @@ func (c *Codex) Usage(ctx context.Context, _ string) (Usage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var out Usage
-	rpc, err := c.sessionClient(ctx)
+	rpc, release, err := c.sessionClient(ctx)
 	if err != nil {
 		return out, err
 	}
-	defer rpc.Close()
+	defer release()
 	var res struct {
 		RateLimits struct{ Primary, Secondary *codexMeter }
 	}

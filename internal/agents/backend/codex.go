@@ -11,24 +11,33 @@ import (
 	"github.com/cuebo/cuebo-server/internal/config"
 )
 
-type Codex struct{ Config config.Agent }
-
-func (c *Codex) Close() error { return nil }
+type Codex struct {
+	Config   config.Agent
+	mu       sync.Mutex
+	runtimes map[string]*codexRuntime
+	closed   bool
+	next     uint64
+}
 
 func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
-	rpc, err := startRPC(c.Config.Command, c.Config.Workspace, "app-server")
+	setup, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	key := ""
+	if req.SessionID != "" {
+		key = "thread:" + req.SessionID
+	}
+	runtime, release, err := c.acquire(setup, key)
 	if err != nil {
 		return err
 	}
-	defer rpc.Close()
-	setup, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	if err = rpc.call(setup, "initialize", map[string]any{"clientInfo": map[string]any{"name": "cuebo_server", "version": "0.7.2"}, "capabilities": map[string]any{"experimentalApi": true}}, nil); err != nil {
-		return err
+	keep := false
+	defer func() { release(keep) }()
+	rpc := runtime.currentRPC()
+	if rpc == nil {
+		return fmt.Errorf("Codex backend is closed")
 	}
-	if err = rpc.notify("initialized", map[string]any{}); err != nil {
-		return err
-	}
+	events := runtime.subscribe()
+	defer runtime.unsubscribe(events)
 	params := map[string]any{"cwd": c.Config.Workspace, "approvalPolicy": c.Config.ApprovalPolicy, "sandbox": "workspace-write"}
 	method := "thread/start"
 	if req.ForkFrom != "" {
@@ -50,6 +59,9 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 	if req.Instruction != "" {
 		params["developerInstructions"] = req.Instruction
 	}
+	// A warm thread must not retain an App tool bridge that the next request
+	// has disabled. Explicitly replace its per-thread MCP configuration.
+	params["config"] = map[string]any{"mcp_servers": map[string]any{"cuebo_app": map[string]any{"enabled": false, "url": "http://127.0.0.1:1"}}}
 	if req.AppToolSession != "" {
 		endpoint, token, err := req.AppTools.MCP(req.AppToolSession)
 		if err != nil {
@@ -72,6 +84,7 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 		return fmt.Errorf("Codex returned no thread ID")
 	}
 	threadID := thread.Thread.ID
+	c.bindRuntime(runtime, threadID)
 	if err = sink.Session(threadID); err != nil {
 		return err
 	}
@@ -98,8 +111,9 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 		return fmt.Errorf("Codex returned no turn ID")
 	}
 	var askMu sync.Mutex
+	var questions sync.WaitGroup
 	askCtx, stopQuestions := context.WithCancel(ctx)
-	defer stopQuestions()
+	defer func() { stopQuestions(); questions.Wait() }()
 	questionErrors := make(chan error, 1)
 	progress := &codexProgress{}
 	ctxDone := ctx.Done()
@@ -125,10 +139,9 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 			return fmt.Errorf("Codex input request failed: %w", questionErr)
 		case <-cancelDeadline:
 			return fmt.Errorf("Codex cancellation outcome is unconfirmed")
-		case f, ok := <-rpc.frames:
-			if !ok {
-				return fmt.Errorf("Codex exited before turn completion")
-			}
+		case <-events.exited:
+			return fmt.Errorf("Codex exited before turn completion")
+		case f := <-events.frames:
 			var p struct {
 				ThreadID string `json:"threadId"`
 				TurnID   string `json:"turnId"`
@@ -155,7 +168,9 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 				continue
 			}
 			if len(f.ID) > 0 {
+				questions.Add(1)
 				go func(f rpcFrame) {
+					defer questions.Done()
 					askMu.Lock()
 					defer askMu.Unlock()
 					if askCtx.Err() != nil {
@@ -203,6 +218,7 @@ func (c *Codex) Run(ctx context.Context, req Request, sink Sink) error {
 				if p.Turn.ID != turn.Turn.ID {
 					continue
 				}
+				keep = true
 				switch p.Turn.Status {
 				case "completed":
 					return nil

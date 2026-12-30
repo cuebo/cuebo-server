@@ -103,11 +103,20 @@ func TestManagedOpenCodeStartsWithoutLoggingPassword(t *testing.T) {
 	}
 }
 func codexPeer() {
+	if marker := os.Getenv("CUEBO_CODEX_START_MARKER"); marker != "" {
+		file, err := os.OpenFile(marker, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		if err != nil {
+			os.Exit(10)
+		}
+		fmt.Fprintln(file, os.Getpid())
+		file.Close()
+	}
 	enc := json.NewEncoder(os.Stdout)
 	scan := bufio.NewScanner(os.Stdin)
 	send := func(v any) { _ = enc.Encode(v) }
 	turn := "turn-1"
 	thread := "thread-1"
+	turns := 0
 	completed := func(status string) {
 		send(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": thread, "turn": map[string]any{"id": turn, "status": status}}})
 	}
@@ -137,8 +146,17 @@ func codexPeer() {
 			thread = "copy"
 			send(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]string{"id": thread}}})
 		case "thread/start", "thread/resume":
+			var params struct {
+				ThreadID string `json:"threadId"`
+			}
+			_ = json.Unmarshal(f.Params, &params)
+			if params.ThreadID != "" {
+				thread = params.ThreadID
+			}
 			send(map[string]any{"id": f.ID, "result": map[string]any{"thread": map[string]string{"id": thread}}})
 		case "turn/start":
+			turns++
+			turn = fmt.Sprintf("turn-%d", turns)
 			if expected := os.Getenv("CUEBO_EXPECT_MODEL"); expected != "" {
 				var params struct {
 					Model string `json:"model"`

@@ -135,6 +135,13 @@ func TestLiveAppToolBridge(t *testing.T) {
 			sink.mu.Lock()
 			request.SessionID = sink.session
 			sink.mu.Unlock()
+			nativePID := 0
+			if codex, ok := b.(*Codex); ok {
+				codex.mu.Lock()
+				runtime := codex.runtimes["thread:"+request.SessionID]
+				codex.mu.Unlock()
+				nativePID = runtime.currentRPC().cmd.Process.Pid
+			}
 			request.Text = "Call native_read again and return only its exact marker."
 			sink2 := &captureSink{approval: "approve"}
 			if err = b.Run(ctx, request, sink2); err != nil {
@@ -145,6 +152,27 @@ func TestLiveAppToolBridge(t *testing.T) {
 			sink2.mu.Unlock()
 			if !strings.Contains(answer, marker) {
 				t.Fatalf("resumed marker missing: %q", answer)
+			}
+			if codex, ok := b.(*Codex); ok {
+				codex.mu.Lock()
+				runtime := codex.runtimes["thread:"+request.SessionID]
+				codex.mu.Unlock()
+				if runtime.currentRPC().cmd.Process.Pid != nativePID {
+					t.Fatal("native second turn replaced app-server")
+				}
+				request.AppToolSession = ""
+				request.Text = "Do not use any tools. Reply with exactly NATIVE_REUSE_OK."
+				plain := &captureSink{approval: "approve"}
+				if err := b.Run(ctx, request, plain); err != nil {
+					t.Fatal("warm thread could not disable App tools", err)
+				}
+				if !strings.Contains(plain.text, "NATIVE_REUSE_OK") {
+					t.Fatal("plain resumed turn failed")
+				}
+				if runtime.currentRPC().cmd.Process.Pid != nativePID {
+					t.Fatal("third turn replaced app-server")
+				}
+				t.Log("three real Codex turns reused one process; MCP enabled then disabled")
 			}
 			cancel()
 		})

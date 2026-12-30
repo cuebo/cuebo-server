@@ -17,7 +17,7 @@ import (
 	"strings"
 )
 
-const Version = "0.7.2"
+const Version = "0.7.3"
 
 type Route struct {
 	Pattern string
