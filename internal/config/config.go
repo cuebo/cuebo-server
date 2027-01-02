@@ -22,10 +22,22 @@ type Agent struct {
 	Backend        string `json:"backend"`
 	Workspace      string `json:"workspace"`
 	Command        string `json:"command,omitempty"`
+	DSHNode        string `json:"dsh_node,omitempty"`
 	Model          string `json:"model,omitempty"`
 	ApprovalPolicy string `json:"approval_policy,omitempty"`
 	Endpoint       string `json:"endpoint,omitempty"`
 	PasswordEnv    string `json:"password_env,omitempty"`
+}
+
+func CommandForBackend(backend string) string {
+	switch backend {
+	case "codex", "opencode", "claude":
+		return backend
+	case "dsh", "deepseek":
+		return "dsh"
+	default:
+		return ""
+	}
 }
 
 func Load(path string) (Config, error) {
@@ -62,7 +74,8 @@ func Load(path string) (Config, error) {
 			return c, fmt.Errorf("invalid or duplicate agent ID %q", a.ID)
 		}
 		seen[a.ID] = true
-		if a.Backend != "codex" && a.Backend != "opencode" {
+		command := CommandForBackend(a.Backend)
+		if command == "" {
 			return c, fmt.Errorf("unsupported backend %q", a.Backend)
 		}
 		a.Workspace, err = filepath.Abs(a.Workspace)
@@ -74,12 +87,15 @@ func Load(path string) (Config, error) {
 			return c, fmt.Errorf("workspace for %s must be an existing directory", a.ID)
 		}
 		if a.Command == "" {
-			a.Command = a.Backend
+			a.Command = command
+		}
+		if a.DSHNode != "" && (command != "dsh" || !filepath.IsAbs(a.DSHNode)) {
+			return c, fmt.Errorf("dsh_node for %s requires the dsh backend and an absolute Node executable path", a.ID)
 		}
 		if a.ApprovalPolicy == "" {
 			a.ApprovalPolicy = "on-request"
 		}
-		if a.Backend == "codex" && a.ApprovalPolicy != "on-request" && a.ApprovalPolicy != "untrusted" && a.ApprovalPolicy != "never" {
+		if command != "opencode" && a.ApprovalPolicy != "on-request" && a.ApprovalPolicy != "untrusted" && a.ApprovalPolicy != "never" {
 			return c, fmt.Errorf("invalid approval_policy for %s", a.ID)
 		}
 		if a.Backend == "opencode" && a.Endpoint != "" {

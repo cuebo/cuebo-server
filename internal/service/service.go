@@ -57,7 +57,7 @@ func Run(args []string, out io.Writer) error {
 	}
 	f := flag.NewFlagSet("service "+args[0], flag.ContinueOnError)
 	f.StringVar(&root, "root", root, "per-user installation directory")
-	backend := f.String("backend", "codex", "codex or opencode")
+	backend := f.String("backend", "codex", "codex, opencode, claude or dsh (deepseek)")
 	workspace := f.String("workspace", "", "absolute workspace directory")
 	port := f.Int("port", 7340, "server port")
 	var bind string
@@ -150,13 +150,37 @@ func Configure(root, backend, workspace string, port int) error {
 	return configure(root, backend, workspace, port, "")
 }
 
+// npm's dsh uses /usr/bin/env node. A login service has a different PATH
+// from the shell that configured it. Pin the interpreter with the CLI.
+func dshNode(command string) (string, error) {
+	f, err := os.Open(command)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	header, err := io.ReadAll(io.LimitReader(f, 128))
+	if err != nil {
+		return "", err
+	}
+	line, _, _ := strings.Cut(string(header), "\n")
+	if strings.TrimSpace(line) != "#!/usr/bin/env node" {
+		return "", nil
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		return "", fmt.Errorf("npm dsh requires Node.js on the configuration PATH: %w", err)
+	}
+	return filepath.Abs(node)
+}
+
 func configure(root, backend, workspace string, port int, bind string) error {
 	ip := net.ParseIP(bind)
 	if bind != "" && ip == nil {
 		return fmt.Errorf("bind must be an IP address")
 	}
-	if backend != "codex" && backend != "opencode" {
-		return fmt.Errorf("backend must be codex or opencode")
+	name := config.CommandForBackend(backend)
+	if name == "" {
+		return fmt.Errorf("backend must be codex, opencode, claude or dsh")
 	}
 	if port < 1 || port > 65535 || !filepath.IsAbs(workspace) {
 		return fmt.Errorf("an absolute workspace and valid port are required")
@@ -165,9 +189,16 @@ func configure(root, backend, workspace string, port int, bind string) error {
 	if err != nil || !st.IsDir() {
 		return fmt.Errorf("workspace must be an existing directory")
 	}
-	command, err := backendCommand(backend)
+	command, err := backendCommand(name)
 	if err != nil {
 		return err
+	}
+	var node string
+	if name == "dsh" {
+		node, err = dshNode(command)
+		if err != nil {
+			return err
+		}
 	}
 	if backend == "opencode" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -195,7 +226,7 @@ func configure(root, backend, workspace string, port int, bind string) error {
 	if ip != nil {
 		cfg.Listen = net.JoinHostPort(ip.String(), portString)
 	}
-	next := config.Agent{ID: backend, Backend: backend, Workspace: workspace, Command: command, ApprovalPolicy: "on-request"}
+	next := config.Agent{ID: backend, Backend: backend, Workspace: workspace, Command: command, DSHNode: node, ApprovalPolicy: "on-request"}
 	found := false
 	changed := cfg.Listen != previousListen
 	for i, a := range cfg.Agents {
@@ -207,6 +238,7 @@ func configure(root, backend, workspace string, port int, bind string) error {
 			next = a
 			next.Workspace = workspace
 			next.Command = command
+			next.DSHNode = node
 			changed = changed || !reflect.DeepEqual(a, next)
 			cfg.Agents[i] = next
 		}

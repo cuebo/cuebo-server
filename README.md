@@ -1,6 +1,6 @@
 # Cuebo Server
 
-Cuebo 的模块化 Go 服务端。首个模块将 **Codex 和 OpenCode** 暴露为标准 **A2A 1.0** Agent，App 可通过 SSH 隧道访问。
+Cuebo 的模块化 Go 服务端。Agent 模块通过 **A2A 1.0** 提供 Codex、OpenCode、Claude Code 和 DeepSeek Harness。App 可通过 SSH 隧道访问。
 
 服务端基础层不依赖 A2A。文件、终端等后续能力可作为独立模块加入，共享认证、HTTP 路由和生命周期。目前提供 Agent 与 App 工具桥接两个模块。
 
@@ -9,12 +9,12 @@ Cuebo 的模块化 Go 服务端。首个模块将 **Codex 和 OpenCode** 暴露�
 - 官方 `a2a-go/v2` SDK 实现 JSON-RPC 和 HTTP+JSON（REST）两种标准绑定。
 - Agent Card、发送消息、流式输出、任务查询与列表、取消、任务重新订阅。
 - 同一 `contextId` 复用原生会话；同一会话串行执行，不同会话允许并发。
-- [手动导入电脑会话与查询用量](docs/sessions.md)，支持 Codex 与 OpenCode。服务端凭据可读取同一系统用户的跨项目会话历史，请仅分享给可信设备。
+- [手动导入电脑会话与查询用量](docs/sessions.md)支持 Codex、OpenCode 和 Claude Code。DeepSeek Harness 支持通过同一 `contextId` 续聊。
 - SQLite 保存任务快照、消息去重记录、事件和原生会话映射。
 - HTTP / SSE 断开只停止观察，Agent 在服务端继续运行。
 - 原生思考与工具/命令事件持久化，支持按游标完整补拉，便于 App 退出后恢复过程记录。详见 [事件日志扩展](docs/progress.md)。
 - 审批使用标准 `input-required` 状态；用带相同 `taskId` 的用户消息回复 `approve`、`approve-session` 或 `deny`。
-- 通过独立的 App 工具桥接模块，把 App 已启用、已授权的工具作为会话专属 MCP 服务交给 Codex / OpenCode，继续复用 App 的交互、权限和工具界面。详见 [App 工具桥接](docs/app-tools.md)。
+- 通过独立的 App 工具桥接模块，把 App 已启用、已授权的工具作为会话专属 MCP 服务交给各原生 Agent。详见 [App 工具桥接](docs/app-tools.md)。
 - 首次启动生成持久化 Host ID 和 Bearer Token；默认只监听回环地址。
 
 支持标准 A2A 文本与内联文件（Raw Part，含 `mediaType` / `filename`）。图片、PDF、文本、代码及其他文件会保存到服务端工作目录并交给原生 Agent；实际解析能力取决于模型和宿主工具。Codex 的常见图片使用原生 `localImage`，OpenCode 使用原生文件附件。不会自动下载客户端提供的文件 URL。
@@ -25,13 +25,21 @@ OpenCode v2 的 `form.created` 及待答表单查询已桥接为 `input-required
 
 支持从原生服务查询模型并在下一次请求切换模型，保持同一 A2A context 和原生会话；不修改原生全局模型配置。模型选择通过 [可选扩展](docs/model-selection.md) 传递，普通 A2A 客户端不需使用它。
 
-推送通知、跨机器调度、Claude、DSH 尚未实现。可选能力未实现时返回标准 A2A 错误。
+推送通知和跨机器调度尚未实现。
 
 ## 环境
 
 - 下载预编译包即可运行，支持 macOS / Linux 的 arm64 和 amd64，无需 Go 或 CGO。源码构建需要 Go 1.26+。
 - Codex：安装支持 `codex app-server` 的 CLI，并在服务端配置有效的登录和模型。
 - OpenCode：安装并配置 v2 CLI；验证版本为 2.6.4。旧版 v1 API 不在本版支持范围内。
+- Claude Code 使用 `claude` CLI。请在服务用户下完成登录或通过服务进程环境提供 `ANTHROPIC_API_KEY`。
+- Claude Agent Card 的 `claude-auth/v1` 扩展提供 `params.authUrl`，对应 `GET /agents/{id}/auth`。客户端使用服务端 Bearer 凭据查询。服务端在 Agent 工作目录运行 `claude auth status --json`，只返回登录状态和认证方式。用户通过 SSH 在宿主机运行 `claude auth login` 完成登录，然后重新检查状态。
+- DeepSeek Harness 使用 `dsh --profile sdk`。通过 npm 安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 时，请在执行 `service configure` 或 `service install` 的终端中将兼容的 Node.js 放在 `PATH` 首位。对于通过 `/usr/bin/env node` 启动的脚本，服务端会把 Node.js 的绝对路径保存到 `dsh_node`。更换 Node.js 后重新配置即可更新路径。
+- 用运行服务的系统账号打开 `dsh web`，在模型设置中保存 DeepSeek API Key。也可以直接在服务进程环境设置 `DEEPSEEK_API_KEY`。登录服务可能不会继承终端的环境变量。设置密钥和运行服务时应使用同一持久化的 `DSH_HOME`，npm 版默认为 `~/.dsh`。使用 Python 打包的运行时需显式设置该目录。
+
+Claude Code 和 DeepSeek Harness 每轮启动一个独立进程。服务端用已保存的原生会话 ID 续聊。Claude 按文本增量输出，DeepSeek 在每个原生助手消息完成时更新答案。两者都支持工具进度、用户提问和取消。原生工具需要确认时，`approve` 和 `approve-session` 都只授权本次操作。
+
+DeepSeek 默认使用 `deepseek-official` 的 `deepseek-flash`。工作区内的操作遵循原生 `workspace-write` 预设，`approval_policy: untrusted` 使用 `read-only`。`never` 拒绝需要额外审批的调用。不要把模型密钥写进 Agent 配置。
 
 Codex 为每个会话复用常驻 app-server；模型、历史和用量查询复用独立的控制进程。不同会话的事件、审批与取消分别处理。空闲进程在 5 分钟后回收，进程池优先回收空闲实例，保留活跃任务；原生进程退出后，下次请求重新启动并恢复已保存的线程，不自动重放结果不明的回合。
 
@@ -46,6 +54,8 @@ OpenCode 的 `endpoint` 留空时，由服务端自动启动并管理 `opencode 
 ./cuebo-server service status
 # 添加 OpenCode，可复用同一服务和端口；配置更新会正常重启服务。
 ./cuebo-server service install --backend opencode --workspace /absolute/project --port 7340
+./cuebo-server service install --backend claude --workspace /absolute/project --port 7340
+./cuebo-server service install --backend dsh --workspace /absolute/project --port 7340
 ```
 
 默认目录为 `~/.local/share/cuebo-server`。安装优先注册 macOS 用户 launchd / Linux systemd --user；宿主不支持时退回脱离 SSH 的后台进程，返回 `serviceMode: detached`，该模式不保证重启或注销后自动恢复。原生 Agent 必须已安装、登录并配置模型。不会要求管理员权限。
@@ -84,6 +94,10 @@ opencode serve --hostname 127.0.0.1 --port 4096
 |---|---|---|---|
 | Codex | `/agents/codex/.well-known/agent-card.json` | `/agents/codex/a2a` | `/agents/codex/rest` |
 | OpenCode | `/agents/opencode/.well-known/agent-card.json` | `/agents/opencode/a2a` | `/agents/opencode/rest` |
+| Claude Code | `/agents/claude/.well-known/agent-card.json` | `/agents/claude/a2a` | `/agents/claude/rest` |
+| DeepSeek Harness | `/agents/dsh/.well-known/agent-card.json` | `/agents/dsh/a2a` | `/agents/dsh/rest` |
+
+使用 `--backend deepseek` 时，服务使用同一个 `dsh` CLI，Agent ID 为 `deepseek`。App 可通过标准 Agent Card 连接已配置的服务。
 
 Agent Card 可公开发现，任务 API 需要 `Authorization: Bearer <.state/token>`。支持的协议版本、绑定和能力均在 Card 中声明。任意兼容 A2A 1.0 的客户端都可以接入，无需 Cuebo 私有 SDK。
 
@@ -140,7 +154,7 @@ internal/host/            通用路由、认证、Host ID、模块接口、目�
 internal/config/          本地部署配置
 internal/service/         用户级安装、进程管理与私密连接信息
 internal/agents/          Agent 任务管理、会话与 A2A 协议适配
-internal/agents/backend/  Codex app-server / OpenCode v2 原生适配
+internal/agents/backend/  Codex、OpenCode、Claude Code 和 DeepSeek Harness 原生适配
 internal/agents/store/    Agent 模块的 SQLite 存储
 ```
 

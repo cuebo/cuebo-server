@@ -170,7 +170,7 @@ func (c *Codex) acquire(ctx context.Context, key string) (*codexRuntime, func(bo
 		r.rpcMu.Unlock()
 		c.mu.Unlock()
 		go r.pump(rpc)
-		if err = rpc.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "cuebo_server", "version": "0.7.3"}, "capabilities": map[string]bool{"experimentalApi": true}}, nil); err == nil {
+		if err = rpc.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "cuebo_server", "version": "0.8.0"}, "capabilities": map[string]bool{"experimentalApi": true}}, nil); err == nil {
 			err = rpc.notify("initialized", map[string]any{})
 		}
 		if err != nil {

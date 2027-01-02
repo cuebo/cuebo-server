@@ -27,6 +27,7 @@ type rpcError struct {
 func (e *rpcError) Error() string { return fmt.Sprintf("native RPC %d: %s", e.Code, e.Message) }
 
 type rpcClient struct {
+	version   string
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
 	writeMu   sync.Mutex
@@ -43,6 +44,10 @@ type rpcClient struct {
 func startRPC(command, dir string, args ...string) (*rpcClient, error) {
 	cmd := exec.Command(command, args...)
 	cmd.Dir = dir
+	return startRPCProcess(cmd, "")
+}
+
+func startRPCProcess(cmd *exec.Cmd, version string) (*rpcClient, error) {
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -56,7 +61,7 @@ func startRPC(command, dir string, args ...string) (*rpcClient, error) {
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
-	c := &rpcClient{cmd: cmd, stdin: in, pending: map[string]chan rpcFrame{}, frames: make(chan rpcFrame, 256), done: make(chan struct{}), stop: make(chan struct{})}
+	c := &rpcClient{version: version, cmd: cmd, stdin: in, pending: map[string]chan rpcFrame{}, frames: make(chan rpcFrame, 256), done: make(chan struct{}), stop: make(chan struct{})}
 	go func() {
 		defer close(c.done)
 		defer close(c.frames)
@@ -89,7 +94,10 @@ func startRPC(command, dir string, args ...string) (*rpcClient, error) {
 	return c, nil
 }
 
-func (c *rpcClient) write(v any) error {
+func (c *rpcClient) write(v map[string]any) error {
+	if c.version != "" {
+		v["jsonrpc"] = c.version
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	return json.NewEncoder(c.stdin).Encode(v)
@@ -104,6 +112,10 @@ func (c *rpcClient) reject(id json.RawMessage) error {
 	return c.write(map[string]any{"id": id, "error": rpcError{Code: -32601, Message: "Unsupported client request"}})
 }
 func (c *rpcClient) call(ctx context.Context, method string, params, out any) error {
+	return c.callWithEvents(ctx, method, params, out, nil)
+}
+
+func (c *rpcClient) callWithEvents(ctx context.Context, method string, params, out any, receive func(rpcFrame) error) error {
 	id := strconv.FormatInt(c.next.Add(1), 10)
 	ch := make(chan rpcFrame, 1)
 	c.mu.Lock()
@@ -113,19 +125,32 @@ func (c *rpcClient) call(ctx context.Context, method string, params, out any) er
 	if err := c.write(map[string]any{"id": json.RawMessage(id), "method": method, "params": params}); err != nil {
 		return err
 	}
-	select {
-	case f := <-ch:
-		if f.Error != nil {
-			return f.Error
+	var frames <-chan rpcFrame
+	if receive != nil {
+		frames = c.frames
+	}
+	for {
+		select {
+		case f := <-ch:
+			if f.Error != nil {
+				return f.Error
+			}
+			if out != nil {
+				return json.Unmarshal(f.Result, out)
+			}
+			return nil
+		case f, ok := <-frames:
+			if !ok {
+				return fmt.Errorf("native RPC connection ended: %v", c.err)
+			}
+			if err := receive(f); err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.done:
+			return fmt.Errorf("native RPC connection ended: %v", c.err)
 		}
-		if out != nil {
-			return json.Unmarshal(f.Result, out)
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.done:
-		return fmt.Errorf("native RPC connection ended: %v", c.err)
 	}
 }
 func (c *rpcClient) Close() error {

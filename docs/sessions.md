@@ -4,6 +4,8 @@ Agent Card 的可选扩展 `https://cuebo.app/extensions/sessions/v1` 提供 `pa
 
 ## 数据范围
 
+Claude Code 从当前工作区的原生 JSONL 记录读取历史。导入时创建原生分支。重置会话会解除 Cuebo 的会话映射，原生历史仍保留在宿主机。DeepSeek Harness 通过已保存的会话 ID 续聊，Agent Card 仅在支持历史导入时声明该扩展。
+
 持有服务端凭据的客户端可以查看该服务用户能访问的原生历史，包括在其他项目目录中直接使用 Codex、OpenCode 创建的会话。请只向可信设备提供凭据。不同系统用户、独立的 CODEX_HOME 或 OpenCode 数据目录之间不共享历史。后续执行沿用服务端的 Agent 配置，导入不会改变原会话。
 
 ## 客户端调用

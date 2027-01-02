@@ -26,6 +26,12 @@ go test -race ./...
 - Codex 子进程 fixture：初始化、恢复、文本流、命令审批、原生 `turn/interrupt`。
 - OpenCode HTTP fixture：原生权限回复、SSE 断开后读取持久化结果、无重复派发。
 
+## DeepSeek Harness 原生协议验证
+
+在 macOS arm64 上使用 npm 版 `dsh 0.4.0-rc.2` 和 Node.js 26.13.1，将模型请求发往本机模拟接口。验证了同一会话在服务端重启后续聊、切换模型、调用 App 工具、回答用户提问，以及在等待输入时取消任务。模拟接口检查了续聊请求中的历史内容和模型 ID。测试使用模拟凭据，未调用付费模型。
+
+缺少密钥时，原生 SDK 返回 `MISSING_CREDENTIAL`。后端测试覆盖凭据缺失、认证失败、额度不足、频率限制和上下文超限，并检查未知错误不会把原始消息传给客户端。
+
 ## 真实 Agent
 
 使用实际安装的 CLI 与本机已有登录配置，在独立工作目录中验证：
@@ -66,7 +72,7 @@ Linux 原生测试由仓库 CI 单独执行；交叉编译成功不等同于已�
 
 - 毛球 App 的界面接线、真机 SSH 连接和远程主机安装尚未进行。
 - 网关重启后接管原生在途回合尚未实现；当前保留记录、明确报告结果未确认、不自动重发。
-- 图片 / 文件产物、Webhook 推送、多租户、Claude、DSH 尚未实现。
+- Webhook 推送和多租户尚未实现。
 - 尚未覆盖各家全部原生交互；Codex 已适配命令/文件审批和用户提问，OpenCode 已适配权限审批，复杂原生表单暂未适配。
 
 ## 协议来源
@@ -75,6 +81,8 @@ Linux 原生测试由仓库 CI 单独执行；交叉编译成功不等同于已�
 - [官方 A2A Go SDK](https://github.com/a2aproject/a2a-go)
 - [Codex app-server](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md)
 - [OpenCode 原生服务 API](https://opencode.ai/docs/build/api)
+- [Claude Code CLI](https://code.claude.com/docs/en/cli-reference)
+- [DeepSeek Harness SDK 协议](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/sdk/protocol)
 
 ## v0.4.0 additions
 

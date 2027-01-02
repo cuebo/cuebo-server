@@ -52,6 +52,34 @@ func TestConfigureCreatesPrivateManagedConfiguration(t *testing.T) {
 	}
 }
 
+func TestConfigureNativeHarnessesOnOneHost(t *testing.T) {
+	root, workspace, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("PATH", bin)
+	for _, name := range []string{"claude", "dsh"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"claude", "dsh", "deepseek", "claude"} {
+		if err := Configure(root, name, workspace, 7340); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := config.Load(filepath.Join(root, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Agents) != 3 {
+		t.Fatal(cfg.Agents)
+	}
+	want := map[string]string{"claude": "claude", "dsh": "dsh", "deepseek": "dsh"}
+	for _, agent := range cfg.Agents {
+		if agent.Backend != agent.ID || agent.Command != filepath.Join(bin, want[agent.ID]) || agent.Workspace != workspace {
+			t.Fatal(agent)
+		}
+	}
+}
+
 func TestServiceBindSurvivesReconfigure(t *testing.T) {
 	fakeCommand(t)
 	root, workspace := t.TempDir(), t.TempDir()

@@ -10,6 +10,7 @@ App 在每次远程运行前从同一套本地运行时生成完整的已启用�
 - A2A 用户消息的扩展元数据包含 `sessionId` 和 Agent 上下文。会话绑定到同一个服务端 Agent 与 A2A context，App 安装身份参与作用域隔离。
 - 服务端通过 `/v1/app-tools/mcp/{id}` 提供 Streamable HTTP MCP，使用会话专属随机凭据，不把 host Bearer 交给原生 CLI。MCP 初始化、目录发现及调用使用标准方法。
 - Codex 通过每个线程的临时 MCP 配置接入；该桥接服务的调用许可交给 App 现有权限流程，宿主命令审批策略保持原配置。OpenCode 通过运行时 MCP API 接入，等待目录连接完成后再提交任务，每个 App 会话使用独立受管进程。
+- Claude Code 使用 `--mcp-config`，DeepSeek Harness 使用 `--patch`。两者按回合加载会话专属配置，结束后删除临时文件。调用权限由 App 工具桥接处理。
 
 桥接使用 HTTP，可通过 SSH 隧道或[局域网 IP](../README.md#局域网直连)访问。默认只监听本机。显式监听 `0.0.0.0` 时，原生 CLI 的 MCP 回调仍连接 `127.0.0.1`，使用会话专属凭据。服务端没有内置 TLS 和多用户身份隔离。
 
